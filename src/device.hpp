@@ -1,0 +1,127 @@
+#pragma once
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <stop_token>
+#include <string>
+#include <vector>
+
+namespace e1682 {
+using Ip = std::uint32_t;
+using Bytes = std::vector<std::uint8_t>;
+using Mac = std::array<std::uint8_t, 6>;
+using Id = std::array<std::uint8_t, 4>;
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+struct Endpoint {
+    Ip ip{};
+    std::uint16_t port{};
+    bool operator==(const Endpoint&) const = default;
+};
+struct Network {
+    Endpoint endpoint;
+    Ip gateway{};
+    Ip mask{};
+    Mac mac{};
+    bool operator==(const Network&) const = default;
+};
+struct Info {
+    Id id{}, hardware{}, firmware{};
+    Network network;
+    std::uint8_t range{};
+    std::uint16_t boot{}, divider{};
+    bool verifiedHardware() const;
+};
+struct Binding {
+    NET_IFINDEX index{};
+    Ip source{};
+};
+struct Adapter {
+    Binding binding;
+    std::wstring name;
+    unsigned prefix{};
+};
+struct Subnet {
+    Ip base{};
+    unsigned prefix{};
+    Ip first() const;
+    Ip last() const;
+    bool contains(Ip ip) const;
+};
+struct Failure {
+    std::wstring message;
+};
+struct Cancelled {};
+
+std::optional<Ip> parseIp(const std::wstring& value);
+std::optional<Mac> parseMac(const std::wstring& value);
+std::optional<Subnet> parseSubnet(const std::wstring& value);
+std::wstring formatIp(Ip ip);
+std::wstring formatHex(std::span<const std::uint8_t> bytes, wchar_t separator = L':');
+std::wstring formatEndpoint(Endpoint endpoint);
+std::wstring formatRate(std::uint16_t divider);
+std::optional<std::uint16_t> parseRate(const std::wstring& value);
+bool validDeviceIp(Ip ip);
+bool validNetwork(const Network& value);
+Ip prefixMask(unsigned prefix);
+std::vector<Adapter> adapters();
+bool specificRoute(Ip target, NET_IFINDEX index);
+bool occupiedOnLink(Ip target, Binding binding, const Mac& own);
+std::wstring systemError(DWORD code);
+void pause(std::stop_token stop, std::chrono::milliseconds duration);
+
+class Winsock {
+public:
+    Winsock();
+    ~Winsock();
+    Winsock(const Winsock&) = delete;
+    Winsock& operator=(const Winsock&) = delete;
+};
+
+class TemporaryAddress {
+public:
+    TemporaryAddress() = default;
+    ~TemporaryAddress();
+    TemporaryAddress(const TemporaryAddress&) = delete;
+    TemporaryAddress& operator=(const TemporaryAddress&) = delete;
+    Binding acquire(const Adapter& adapter, Subnet subnet, Ip excluded, std::stop_token stop);
+    void renew();
+    void release() noexcept;
+private:
+    MIB_UNICASTIPADDRESS_ROW row_{};
+    bool owned_{};
+    Clock::time_point nextRenewal_{};
+};
+
+Bytes command(std::uint16_t opcode, std::span<const std::uint8_t> data);
+Info decodeInfo(std::span<const std::uint8_t> frame);
+Bytes networkCommand(const Network& net);
+
+class Connection {
+public:
+    Connection() = default;
+    ~Connection();
+    Connection(const Connection&) = delete;
+    Connection& operator=(const Connection&) = delete;
+    void open(Endpoint endpoint, Binding binding, std::stop_token stop,
+              std::chrono::milliseconds timeout = 1500ms);
+    void close() noexcept;
+    void send(const Bytes& frame, std::stop_token stop);
+    Info info(std::stop_token stop, std::chrono::milliseconds timeout = 1500ms);
+    bool echo(std::stop_token stop);
+    void restart(std::stop_token stop);
+    Info applyAdc(bool range, std::uint16_t value, std::stop_token stop);
+private:
+    void ready(bool write, Clock::time_point deadline, std::stop_token stop);
+    Bytes receive(std::size_t size, std::chrono::milliseconds timeout, std::stop_token stop);
+    SOCKET socket_{INVALID_SOCKET};
+    Clock::time_point lastSent_{};
+};
+}
