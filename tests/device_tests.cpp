@@ -1,0 +1,448 @@
+#include "session.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <iostream>
+#include <stdexcept>
+
+using namespace e1682;
+namespace {
+void check(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+template<class Callback> void expectFailure(Callback callback) {
+    try { callback(); } catch (const Failure&) { return; }
+    throw std::runtime_error("expected protocol or network failure");
+}
+
+Bytes sample() {
+    return {0xaa,0x55,0x2e,0x52,0xa4,0x26,0x20,0,0x14,0x23,0x45,0,0,0x6d,0x12,3,0x0d,
+            192,168,0,22,0x70,0x17,192,168,0,1,255,255,255,0,0x80,0x7d,0xd7,0x53,0x97,0xd6,
+            2,13,0,0x8a,2,0xde,0xad,0xbe,0xef};
+}
+void codec() {
+    auto frame = sample();
+    const auto info = decodeInfo(frame);
+    check(info.verifiedHardware(), "hardware fingerprint");
+    check(info.network.endpoint == Endpoint{0xc0a80016, 6000}, "endpoint fields");
+    check(info.network.gateway == 0xc0a80001 && info.network.mask == 0xffffff00, "gateway and mask offsets");
+    check(info.boot == 13 && info.divider == 650 && info.range == 2, "ADC and counter");
+    check(networkCommand(info.network) == Bytes{0xaa,0x55,0x1b,0xa0,0xa3,192,168,0,22,0x70,0x17,
+          192,168,0,1,255,255,255,0,0x80,0x7d,0xd7,0x53,0x97,0xd6,0x55,0xaa}, "network frame");
+    check(parseMac(L"02:7D:D7:53:97:D6").has_value() && !parseMac(L"01:7D:D7:53:97:D6"), "MAC validation");
+    const auto subnet = parseSubnet(L"192.168.1.250/24");
+    check(subnet && formatIp(subnet->first()) == L"192.168.1.1" &&
+          formatIp(subnet->last()) == L"192.168.1.254", "CIDR bounds");
+    check(parseRate(L"200") == 650 && parseRate(L"10") == 13000 && !parseRate(L"0") &&
+          !parseRate(L"201") && parseRate(formatRate(65535)) == 65535, "sample rate validation");
+    check(validNetwork(info.network), "network validation");
+    auto invalid = info.network;
+    invalid.gateway = 0xc0a80101;
+    check(!validNetwork(invalid), "reject off-subnet gateway");
+    frame[4] = 0x91;
+    expectFailure([&] { decodeInfo(frame); });
+    expectFailure([&] { decodeInfo(std::span{frame}.first(11)); });
+}
+
+enum class MockMode { normal, badHeader, timeout, drops };
+class Mock {
+public:
+    explicit Mock(MockMode mode = MockMode::normal) : mode_(mode) {
+        listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        check(listener_ != INVALID_SOCKET, "create listener");
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        check(bind(listener_, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0 &&
+              listen(listener_, 4) == 0, "listen loopback");
+        int length = sizeof(local);
+        check(getsockname(listener_, reinterpret_cast<sockaddr*>(&local), &length) == 0, "get mock port");
+        endpoint_ = {0x7f000001, ntohs(local.sin_port)};
+        thread_ = std::jthread([this](std::stop_token stop) { serve(stop); });
+    }
+    ~Mock() {
+        thread_.request_stop();
+        thread_.join();
+        closesocket(listener_);
+    }
+    Endpoint endpoint() const { return endpoint_; }
+    unsigned reads() const { return reads_.load(); }
+    unsigned saves() const { return saves_.load(); }
+private:
+    void reply(SOCKET socket, const Bytes& frame, bool split = false) {
+        const auto head = split ? 9u : static_cast<unsigned>(frame.size());
+        send(socket, reinterpret_cast<const char*>(frame.data()), head, 0);
+        if (split) {
+            std::this_thread::sleep_for(25ms);
+            send(socket, reinterpret_cast<const char*>(frame.data() + head),
+                 static_cast<int>(frame.size() - head), 0);
+        }
+    }
+    void serve(std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            fd_set available;
+            FD_ZERO(&available);
+            FD_SET(listener_, &available);
+            timeval delay{0, 50000};
+            if (select(0, &available, nullptr, nullptr, &delay) <= 0) continue;
+            const SOCKET client = accept(listener_, nullptr, nullptr);
+            if (client == INVALID_SOCKET) continue;
+            DWORD timeout = 100;
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+            Bytes buffer;
+            bool restart = false;
+            while (!stop.stop_requested() && !restart) {
+                std::uint8_t data[256];
+                const auto n = recv(client, reinterpret_cast<char*>(data), sizeof(data), 0);
+                if (n < 0 && WSAGetLastError() == WSAETIMEDOUT) continue;
+                if (n <= 0) break;
+                buffer.insert(buffer.end(), data, data + n);
+                while (buffer.size() >= 7 && buffer[2] >= 7 && buffer.size() >= buffer[2]) {
+                    const unsigned size = buffer[2];
+                    switch (buffer[3] | (buffer[4] << 8)) {
+                    case 0xa452: {
+                        const auto count = ++reads_;
+                        if (mode_ == MockMode::timeout) break;
+                        if (mode_ == MockMode::drops && count > 1) {
+                            restart = true;
+                            break;
+                        }
+                        auto response = sample();
+                        response[17] = 127;
+                        response[18] = response[19] = 0;
+                        response[20] = 1;
+                        response[21] = static_cast<std::uint8_t>(endpoint_.port);
+                        response[22] = static_cast<std::uint8_t>(endpoint_.port >> 8);
+                        response[37] = range_;
+                        response[38] = boot_;
+                        response[40] = static_cast<std::uint8_t>(divider_);
+                        response[41] = static_cast<std::uint8_t>(divider_ >> 8);
+                        if (mode_ == MockMode::badHeader) response[0] = 0x55;
+                        reply(client, response, true);
+                        break;
+                    }
+                    case 0xa3d1: reply(client, {0xaa,0x55,8,0xf5,0xfa,0x80,0x55,0xaa}); break;
+                    case 0xa3e2:
+                        range_ = buffer[5];
+                        if (buffer[6] == 2) { savedRange_ = range_; ++saves_; }
+                        break;
+                    case 0xa3d0:
+                        divider_ = static_cast<std::uint16_t>(buffer[5] | (buffer[6] << 8));
+                        if (buffer[7] == 2) { savedDivider_ = divider_; ++saves_; }
+                        break;
+                    case 0xa4c0:
+                        ++boot_;
+                        range_ = savedRange_;
+                        divider_ = savedDivider_;
+                        restart = true;
+                        break;
+                    }
+                    buffer.erase(buffer.begin(), buffer.begin() + size);
+                }
+            }
+            closesocket(client);
+        }
+    }
+    MockMode mode_;
+    SOCKET listener_{};
+    Endpoint endpoint_{};
+    std::atomic<unsigned> reads_{}, saves_{};
+    std::uint8_t range_{2}, savedRange_{2}, boot_{13};
+    std::uint16_t divider_{650}, savedDivider_{650};
+    std::jthread thread_;
+};
+
+void transport() {
+    std::stop_source idle;
+    for (auto mode : {MockMode::normal, MockMode::badHeader, MockMode::timeout}) {
+        Mock mock(mode);
+        Connection client;
+        client.open(mock.endpoint(), {}, idle.get_token());
+        if (mode == MockMode::normal) {
+            check(client.info(idle.get_token()).id == Id{0x26, 0x20, 0, 0x14}, "fragmented read");
+            check(client.echo(idle.get_token()), "validated echo");
+            check(client.applyAdc(true, 1, idle.get_token()).range == 1 && mock.saves() == 1,
+                  "readback and flash command");
+            check(client.applyAdc(false, 13000, idle.get_token()).divider == 13000 && mock.saves() == 2,
+                  "sample rate readback and flash command");
+        } else {
+            expectFailure([&] { client.info(idle.get_token(), 250ms); });
+        }
+    }
+    Mock mock(MockMode::timeout);
+    Connection client;
+    std::stop_source cancel;
+    client.open(mock.endpoint(), {}, cancel.get_token());
+    const auto started = Clock::now();
+    std::jthread interrupt([&] { std::this_thread::sleep_for(75ms); cancel.request_stop(); });
+    try {
+        client.info(cancel.get_token(), 2500ms);
+        throw std::runtime_error("expected cancellation");
+    } catch (const Cancelled&) {
+        check(Clock::now() - started < 750ms, "cancel did not interrupt receive");
+    }
+}
+Event waitEvent(Session& session, const std::function<bool(const Event&)>& predicate,
+                std::chrono::milliseconds timeout) {
+    const auto end = Clock::now() + timeout;
+    while (Clock::now() < end) {
+        for (const auto& event : session.drain())
+            if (predicate(event)) return event;
+        std::this_thread::sleep_for(20ms);
+    }
+    throw std::runtime_error("expected session event did not arrive");
+}
+void worker() {
+    {
+        Mock mock;
+        Session session(false, [] {});
+        session.submit(Job{Action::scan, {mock.endpoint(), {}, {mock.endpoint().ip, 32}}});
+        waitEvent(session, [&](const Event& event) {
+            return event.hit && event.hit->target.endpoint == mock.endpoint();
+        }, 2s);
+        session.submit(Job{Action::connect, {mock.endpoint()}});
+        waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::ready; }, 2s);
+        check(waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 2s).info->boot == 13 &&
+              mock.reads() >= 3, "automatic device polling");
+        session.submit(Job{Action::restart});
+        check(waitEvent(session, [](const Event& e) { return e.info && e.info->boot == 14; }, 8s).info->range == 2,
+              "restart and identity-verified reconnection");
+        session.cancel();
+        waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::offline; }, 2s);
+    }
+    {
+        Mock mock(MockMode::drops);
+        Session session(false, [] {});
+        session.submit(Job{Action::connect, {mock.endpoint()}});
+        waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::offline; }, 4s);
+    }
+}
+
+bool same(const Info& a, const Info& b) {
+    return a.id == b.id && a.hardware == b.hardware && a.firmware == b.firmware &&
+           a.network.mac == b.network.mac;
+}
+void restartAndRead(Connection& client, Endpoint endpoint, Info& info, Binding binding = {}) {
+    client.restart({});
+    pause({}, 5200ms);
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        try {
+            client.open(endpoint, binding, {});
+            info = client.info({});
+            return;
+        } catch (const Failure&) {
+            pause({}, 550ms);
+        }
+    }
+    throw Failure{L"Hardware did not reconnect: " + formatEndpoint(endpoint)};
+}
+void hardware() {
+    const Endpoint original{0xc0a80016, 6000}, alternate{original.ip, 6001};
+    Connection client;
+    client.open(original, {}, {});
+    const auto initial = client.info({});
+    check(initial.verifiedHardware() && initial.network.endpoint == original && client.echo({}), "hardware baseline");
+    auto baseline = initial;
+    restartAndRead(client, original, baseline);
+    check(same(initial, baseline) && initial.boot != baseline.boot && initial.network == baseline.network,
+          "persisted hardware baseline");
+    for (int i = 0; i < 3; ++i) {
+        pause({}, 1s);
+        check(client.info({}).network == baseline.network, "periodic hardware readback");
+    }
+    const std::uint16_t divider = baseline.divider == 13000 ? 26000 : 13000;
+    const std::uint16_t range = baseline.range == 1 ? 2 : 1;
+    Info updated = baseline;
+    Connection collision;
+    bool portBusy = false;
+    try { collision.open(alternate, {}, {}, 650ms); portBusy = true; } catch (const Failure&) {}
+    check(!portBusy, "alternate port is occupied");
+    auto restore = [&] {
+        client.close();
+        bool connected = false;
+        pause({}, 900ms);
+        for (int round = 0; round < 5 && !connected; ++round) {
+            for (auto endpoint : {alternate, original}) {
+                try {
+                    client.open(endpoint, {}, {});
+                    updated = client.info({});
+                    if (!same(baseline, updated)) continue;
+                    connected = true;
+                    break;
+                } catch (const Failure&) {}
+            }
+            if (!connected) pause({}, 900ms);
+        }
+        check(connected, "cannot locate board to restore it");
+        client.applyAdc(true, baseline.range, {});
+        client.applyAdc(false, baseline.divider, {});
+        client.send(networkCommand(baseline.network), {});
+        pause({}, 850ms);
+        const auto boot = updated.boot;
+        restartAndRead(client, original, updated);
+        check(updated.network == baseline.network && updated.range == baseline.range &&
+              updated.divider == baseline.divider && updated.boot != boot && same(baseline, updated),
+              "original persisted settings restored and verified");
+        if (initial.range != baseline.range) {
+            client.send(command(0xa3e2, Bytes{initial.range, 1}), {});
+        }
+        if (initial.divider != baseline.divider) {
+            client.send(command(0xa3d0, Bytes{static_cast<std::uint8_t>(initial.divider),
+                        static_cast<std::uint8_t>(initial.divider >> 8), 1}), {});
+        }
+        updated = client.info({});
+        check(updated.range == initial.range && updated.divider == initial.divider,
+              "original running values restored");
+        std::cout << "restored original port, network and ADC settings; boot count " << updated.boot << '\n';
+    };
+    try {
+        check(client.applyAdc(true, range, {}).range == range, "apply hardware range");
+        check(client.applyAdc(false, divider, {}).divider == divider, "apply hardware rate");
+        auto network = baseline.network;
+        network.endpoint = alternate;
+        client.send(networkCommand(network), {});
+        pause({}, 850ms);
+        restartAndRead(client, alternate, updated);
+        check(updated.network == network && updated.range == range && updated.divider == divider &&
+              updated.boot != baseline.boot && same(baseline, updated), "changed port and persisted ADC settings");
+        std::cout << "verified port 6001 and saved range/rate after restart\n";
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
+}
+
+void alias() {
+    const auto ip = *parseIp(L"192.168.0.118");
+    const auto candidates = adapters();
+    const auto entry = std::ranges::find_if(candidates, [ip](const auto& a) { return a.binding.source == ip; });
+    check(entry != candidates.end(), "test adapter unavailable");
+    Binding binding{};
+    {
+        TemporaryAddress temporary;
+        binding = temporary.acquire(*entry, {0xc0a80100, 24}, 0xc0a801fa, {});
+        const auto active = adapters();
+        check(std::ranges::any_of(active, [ip](const auto& a) { return a.binding.source == ip; }), "original IP changed");
+    }
+    const auto active = adapters();
+    check(std::ranges::none_of(active, [binding](const auto& a) { return a.binding.source == binding.source; }),
+          "temporary address did not clean up");
+}
+void crossHardware() {
+    const Endpoint original{0xc0a80016, 6000}, moved{0xc0a801fa, 6000};
+    const Subnet factory{0xc0a80100, 24};
+    const auto available = adapters();
+    const auto adapter = std::ranges::find_if(available, [&](const Adapter& item) {
+        return (item.binding.source & prefixMask(item.prefix)) ==
+               (original.ip & prefixMask(item.prefix));
+    });
+    check(adapter != available.end(), "board LAN adapter unavailable");
+
+    Connection client;
+    client.open(original, adapter->binding, {});
+    const auto before = client.info({});
+    check(before.verifiedHardware() && before.network.endpoint == original, "cross-subnet baseline");
+    client.close();
+    TemporaryAddress lease;
+    const auto binding = lease.acquire(*adapter, factory, moved.ip, {});
+    check(std::ranges::any_of(adapters(), [&](const auto& row) {
+        return row.binding.index == binding.index && row.binding.source == adapter->binding.source;
+    }), "primary IPv4 address changed");
+    check(!occupiedOnLink(moved.ip, binding, before.network.mac), "factory test IP is already occupied");
+    lease.release();
+    check(std::ranges::none_of(adapters(), [&](const auto& row) {
+        return row.binding.index == binding.index && row.binding.source == binding.source;
+    }), "temporary IPv4 address did not clean up");
+    std::cout << "temporary address preflight and cleanup passed" << std::endl;
+    const auto migrationBinding = lease.acquire(*adapter, factory, moved.ip, {});
+    auto desired = before.network;
+    desired.endpoint = moved;
+    desired.gateway = 0xc0a80101;
+    auto restore = [&] {
+        client.close();
+        pause({}, 900ms);
+        bool located = false;
+        for (int attempt = 0; attempt < 5 && !located; ++attempt) {
+            for (auto endpoint : {moved, original}) {
+                try {
+                    client.open(endpoint, endpoint == moved ? migrationBinding : adapter->binding, {});
+                    if (same(before, client.info({}))) {
+                        located = true;
+                        break;
+                    }
+                } catch (const Failure&) {}
+            }
+            if (!located) pause({}, 900ms);
+        }
+        check(located, "could not locate the test board for recovery");
+        client.send(networkCommand(before.network), {});
+        pause({}, 850ms);
+        Info restored;
+        restartAndRead(client, original, restored, adapter->binding);
+        check(same(before, restored) && restored.network == before.network &&
+              restored.divider == before.divider && restored.range == before.range,
+              "original network and ADC readback after cross-subnet recovery");
+        lease.release();
+        std::cout << "original board settings restored; temporary IPv4 released" << std::endl;
+    };
+    try {
+        client.open(original, adapter->binding, {});
+        check(same(before, client.info({})), "board identity changed before migration");
+        client.send(networkCommand(desired), {});
+        pause({}, 850ms);
+        Info current;
+        restartAndRead(client, moved, current, migrationBinding);
+        check(same(before, current) && current.network == desired && current.boot != before.boot,
+              "cross-subnet reconnection and readback");
+        client.close();
+        pause({}, 900ms);
+        // The work window acquires and releases its own address during discovery.
+        lease.release();
+        {
+            Session session(true, [] {});
+            const Subnet range{moved.ip & prefixMask(28), 28};
+            session.submit(Job{Action::scan, {{range.first(), moved.port}, *adapter, range}});
+            waitEvent(session, [&](const Event& e) { return e.hit && e.hit->target.endpoint == moved; }, 15s);
+        }
+        const auto reacquired = lease.acquire(*adapter, factory, moved.ip, {});
+        check(reacquired.source == migrationBinding.source, "temporary IPv4 changed before restore");
+        std::cout << "cross-subnet discovery and verified readback passed" << std::endl;
+    } catch (...) {
+        if (std::ranges::none_of(adapters(), [&](const auto& a) { return a.binding.source == migrationBinding.source; }))
+            lease.acquire(*adapter, factory, moved.ip, {});
+        restore();
+        throw;
+    }
+    restore();
+}
+
+}
+
+int main(int argc, char** argv) {
+    try {
+        Winsock winsock;
+        const auto mode = argc > 1 ? std::string_view(argv[1]) : "";
+        if (mode == "--hardware") hardware();
+        else if (mode == "--alias") alias();
+        else if (mode == "--cross-hardware") crossHardware();
+        else {
+            codec();
+            transport();
+            worker();
+            std::cout << "Codec, loopback transport, cancellation, polling and restart passed\n";
+        }
+    } catch (const Failure& failure) {
+        const int length = WideCharToMultiByte(CP_UTF8, 0, failure.message.data(),
+            static_cast<int>(failure.message.size()), nullptr, 0, nullptr, nullptr);
+        std::string utf8(length, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, failure.message.data(),
+            static_cast<int>(failure.message.size()), utf8.data(), length, nullptr, nullptr);
+        std::cerr << utf8 << '\n';
+        return 1;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
