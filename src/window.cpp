@@ -163,16 +163,28 @@ private:
         info.lpszText = const_cast<wchar_t*>(text.c_str());
         SendMessageW(tooltip_, exists ? TTM_UPDATETIPTEXTW : TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
     }
-    void populateAdapters(const std::wstring& preferredKey, bool physicalOnlyMatch = false) {
+    void populateAdapters(const std::wstring& key, Ip source, bool startup = false) {
         options_ = adapters();
         SendMessageW(control(adapter), CB_RESETCONTENT, 0, 0);
-        int selected = 0;
-        for (int i = 0; i < static_cast<int>(options_.size()); ++i) {
-            const auto& a = options_[i];
+        for (const auto& a : options_)
             option(adapter, (a.name + L" · " + formatIp(a.binding.source)).c_str());
-            if (!preferredKey.empty() && a.key == preferredKey && (!physicalOnlyMatch || a.physical)) selected = i;
-        }
+        int selected = adapterIndex(options_, key, source);
+        if (selected < 0 || (startup && !options_[selected].physical)) selected = 0;
         if (!options_.empty()) choose(adapter, selected);
+
+        for (int i = static_cast<int>(hits_.size()); i-- > 0;) {
+            auto& a = hits_[i].target.adapter;
+            const int match = adapterIndex(options_, a.key, a.binding.source);
+            if (match < 0) {
+                hits_.erase(hits_.begin() + i);
+                ListView_DeleteItem(control(results), i);
+            } else {
+                a = options_[match];
+                ListView_SetItemText(control(results), i, 2, a.name.data());
+            }
+        }
+        progress_.found = static_cast<unsigned>(hits_.size());
+        renderProgress();
     }
     void language() {
         CheckMenuRadioItem(languageMenu_, chinese, english, english_ ? english : chinese, MF_BYCOMMAND);
@@ -305,7 +317,7 @@ private:
         label(rateLabel, L"采样率（kS/s） / Sample rate (kS/s)");
         edit(rate);
         button(rateApply, L"应用 / Apply");
-        populateAdapters(preference(L"Adapter"), true);
+        populateAdapters(preference(L"Adapter"), parseIp(preference(L"AdapterSource")).value_or(0), true);
         fontAndLayout(GetDpiForWindow(hwnd_));
         language();
         session_ = std::make_unique<Session>(elevated_, [this] { PostMessageW(hwnd_, changed, 0, 0); }, service_);
@@ -803,7 +815,8 @@ private:
             const int cur = selection(adapter);
             const std::wstring currentKey = (cur >= 0 && cur < static_cast<int>(options_.size()))
                 ? options_[cur].key : preference(L"Adapter");
-            populateAdapters(currentKey);
+            const Ip source = cur >= 0 && cur < static_cast<int>(options_.size()) ? options_[cur].binding.source : 0;
+            populateAdapters(currentKey, source);
             enable();
             return;
         }
@@ -850,8 +863,11 @@ private:
             }
             return;
         }
-        if (id == adapter && notification == CBN_SELCHANGE && selection(adapter) >= 0)
-            savePreference(L"Adapter", options_[selection(adapter)].key);
+        if (id == adapter && notification == CBN_SELCHANGE && selection(adapter) >= 0) {
+            const auto& selected = options_[selection(adapter)];
+            savePreference(L"Adapter", selected.key);
+            savePreference(L"AdapterSource", formatIp(selected.binding.source));
+        }
         if (id == scope && notification == CBN_SELCHANGE) { arrange(); return; }
         const bool edited = ((id >= newIp && id <= mac) || id == rate) && notification == EN_CHANGE;
         if (edited || (id == range && notification == CBN_SELCHANGE)) {

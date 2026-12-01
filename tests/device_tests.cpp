@@ -24,6 +24,11 @@ Bytes sample() {
             2,13,0,0x8a,2,0xde,0xad,0xbe,0xef};
 }
 void codec() {
+    std::vector<Adapter> options{{{4, 101}, L"WLAN", 24, true, true, L"nic"},
+                                 {{4, 102}, L"WLAN", 24, true, true, L"nic"}};
+    check(adapterIndex(options, L"nic", 101) == 0 && adapterIndex(options, L"nic", 102) == 1, "retain selected IPv4 binding");
+    options.erase(options.begin());
+    check(adapterIndex(options, L"nic", 101) == 0 && adapterIndex(options, L"removed", 101) == -1, "renewed or removed interface");
     auto frame = sample();
     const auto info = decodeInfo(frame);
     check(info.hardware == Id{0x23,0x45,0,0}, "hardware fingerprint");

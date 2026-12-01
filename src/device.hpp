@@ -73,6 +73,7 @@ bool validDeviceIp(Ip ip);
 bool validNetwork(const Network& value, bool allowOffSubnetGateway = false);
 Ip prefixMask(unsigned prefix);
 std::vector<Adapter> adapters();
+int adapterIndex(std::span<const Adapter> options, const std::wstring& key, Ip source);
 bool specificRoute(Ip target, NET_IFINDEX index);
 bool occupiedOnLink(Ip target, Binding binding, const Mac& own);
 std::wstring systemError(DWORD code);
