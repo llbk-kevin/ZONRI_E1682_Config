@@ -9,7 +9,17 @@
 #include <set>
 
 namespace e1682 {
-enum class Action { connect, refresh, range, rate, network, restart };
+enum class Action { connect, refresh, range, rate, network, restart, restore };
+enum class Field : unsigned { ip = 1, port = 2, gateway = 4, mask = 8, mac = 16, range = 32, rate = 64 };
+using Fields = unsigned;
+constexpr Fields flag(Field f) { return static_cast<Fields>(f); }
+constexpr bool has(Fields fields, Field f) { return (fields & flag(f)) != 0; }
+constexpr Fields networkFields = 31;
+struct ScanSettings {
+    unsigned concurrency{48}, intervalMs{14};
+    bool valid() const { return concurrency >= 1 && concurrency <= 64 && intervalMs >= 14 && intervalMs <= 1000; }
+};
+Network restoredNetwork(Network current, Fields fields);
 enum class Phase { offline, ready, busy, restartPending, restarting };
 struct Target {
     Endpoint endpoint;
@@ -21,7 +31,7 @@ struct Job {
     Target target{};
     std::uint16_t value{};
     Network network{};
-    bool macUnlocked{};
+    Fields fields{};
 };
 struct Hit {
     Target target;
@@ -43,15 +53,17 @@ struct Event {
     std::optional<Network> pending;
     std::optional<Network> previous;
     ScanProgress progress;
+    Fields applied{};
 };
 
 class Session {
 public:
-    Session(bool elevated, std::function<void()> notify);
+    using OpenDevice = std::function<void(Connection&, Endpoint, Binding, std::stop_token)>;
+    Session(bool elevated, std::function<void()> notify, AddressService* service = nullptr, OpenDevice openDevice = {});
     ~Session();
     void submit(Job job);
     void cancel();
-    void startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet> ranges);
+    void startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet> ranges, ScanSettings settings = {});
     void stopScan();
     std::deque<Event> drain();
 private:
@@ -59,13 +71,20 @@ private:
     void execute(const Job& job, std::stop_token stop);
     void emit(Event event);
     void state(Phase phase, std::wstring text);
-    void snapshot(const Info& info);
-    void pendingEvent();
+    void snapshot(const Info& info, Fields applied = 0);
+    void pendingEvent(Fields applied = 0);
     void reserve(Endpoint endpoint, bool additional, std::stop_token stop);
     void finishRestart(std::stop_token stop);
     void open(const Target& target, std::stop_token stop);
     void disconnect();
     void fail(const std::wstring& message);
+    void checkDestination(const Info& before, const Network& desired, std::stop_token stop);
+    void stageNetwork(const Info& before, const Network& desired, Fields applied, std::stop_token stop);
+    bool verified(const Info& before, const Info& after) const;
+    Fields pendingAdc_{};
+    void restore(Fields fields, std::stop_token stop);
+    OpenDevice openDevice_;
+    AddressService* service_;
     bool elevated_;
     std::function<void()> notify_;
     std::mutex mutex_;

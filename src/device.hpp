@@ -70,7 +70,7 @@ std::wstring formatEndpoint(Endpoint endpoint);
 std::wstring formatRate(std::uint16_t divider);
 std::optional<std::uint16_t> parseRate(const std::wstring& value);
 bool validDeviceIp(Ip ip);
-bool validNetwork(const Network& value);
+bool validNetwork(const Network& value, bool allowOffSubnetGateway = false);
 Ip prefixMask(unsigned prefix);
 std::vector<Adapter> adapters();
 bool specificRoute(Ip target, NET_IFINDEX index);
@@ -86,9 +86,17 @@ public:
     Winsock& operator=(const Winsock&) = delete;
 };
 
+class AddressService {
+public:
+    virtual ~AddressService() = default;
+    virtual Binding acquire(const Adapter&, Subnet, Ip, unsigned& handle) = 0;
+    virtual void release(unsigned handle) noexcept = 0;
+    virtual void renew(unsigned handle) = 0;
+};
+
 class TemporaryAddress {
 public:
-    TemporaryAddress() = default;
+    explicit TemporaryAddress(AddressService* service = nullptr) : service_(service) {}
     ~TemporaryAddress();
     TemporaryAddress(const TemporaryAddress&) = delete;
     TemporaryAddress& operator=(const TemporaryAddress&) = delete;
@@ -96,6 +104,8 @@ public:
     void renew();
     void release() noexcept;
 private:
+    AddressService* service_{};
+    unsigned remote_{};
     MIB_UNICASTIPADDRESS_ROW row_{};
     bool owned_{};
     Clock::time_point nextRenewal_{};
@@ -113,6 +123,9 @@ public:
     Connection& operator=(const Connection&) = delete;
     void open(Endpoint endpoint, Binding binding, std::stop_token stop,
               std::chrono::milliseconds timeout = 1500ms);
+    // True means the nonblocking connect completed immediately.
+    bool startOpen(Endpoint endpoint, Binding binding, std::stop_token stop);
+    void finishOpen(std::stop_token stop, std::chrono::milliseconds timeout);
     void close() noexcept;
     void send(const Bytes& frame, std::stop_token stop);
     Info info(std::stop_token stop, std::chrono::milliseconds timeout = 1500ms);

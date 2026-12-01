@@ -136,7 +136,7 @@ bool validDeviceIp(Ip ip) {
     const auto first = ip >> 24;
     return first > 0 && first != 127 && first < 224;
 }
-bool validNetwork(const Network& value) {
+bool validNetwork(const Network& value, bool allowOffSubnetGateway) {
     const auto ip = value.endpoint.ip;
     const auto hostMask = ~value.mask;
     if (!validDeviceIp(ip) || !value.endpoint.port || !validMac(value.mac) ||
@@ -147,7 +147,7 @@ bool validNetwork(const Network& value) {
     };
     return host(ip) && (!value.gateway ||
         (validDeviceIp(value.gateway) && value.gateway != ip && host(value.gateway) &&
-         (value.gateway & value.mask) == (ip & value.mask)));
+         (allowOffSubnetGateway || (value.gateway & value.mask) == (ip & value.mask))));
 }
 std::wstring systemError(DWORD code) {
     wchar_t buffer[256]{};
@@ -229,6 +229,13 @@ bool occupiedOnLink(Ip target, Binding binding, const Mac& own) {
 TemporaryAddress::~TemporaryAddress() { release(); }
 Binding TemporaryAddress::acquire(const Adapter& adapter, Subnet subnet, Ip excluded, std::stop_token stop) {
     release();
+    cancelled(stop);
+    if (service_) {
+        auto binding = service_->acquire(adapter, subnet, excluded, remote_);
+        nextRenewal_ = Clock::now() + 45s;
+        if (stop.stop_requested()) { release(); throw Cancelled{}; }
+        return binding;
+    }
     for (Ip candidate = subnet.last(); candidate >= subnet.first(); --candidate) {
         cancelled(stop);
         if (!validDeviceIp(candidate) || candidate == excluded || candidate == adapter.binding.source)
@@ -270,13 +277,20 @@ Binding TemporaryAddress::acquire(const Adapter& adapter, Subnet subnet, Ip excl
     throw Failure{L"临时地址冲突或检测超时 / Temporary address conflict or detection timeout"};
 }
 void TemporaryAddress::renew() {
-    if (!owned_ || Clock::now() < nextRenewal_) return;
+    if (Clock::now() < nextRenewal_) return;
+    if (remote_) {
+        service_->renew(remote_);
+        nextRenewal_ = Clock::now() + 45s;
+        return;
+    }
+    if (!owned_) return;
     if (const auto code = SetUnicastIpAddressEntry(&row_); code != NO_ERROR)
         throw Failure{L"临时地址续期失败 / Temporary address renewal failed (" +
                       std::to_wstring(code) + L")"};
     nextRenewal_ = Clock::now() + 45s;
 }
 void TemporaryAddress::release() noexcept {
+    if (remote_) { service_->release(remote_); remote_ = 0; }
     if (owned_) {
         DeleteUnicastIpAddressEntry(&row_);
         owned_ = false;
@@ -342,6 +356,9 @@ void Connection::ready(bool writing, Clock::time_point deadline, std::stop_token
 }
 void Connection::open(Endpoint endpoint, Binding binding, std::stop_token stop,
                       std::chrono::milliseconds timeout) {
+    if (!startOpen(endpoint, binding, stop)) finishOpen(stop, timeout);
+}
+bool Connection::startOpen(Endpoint endpoint, Binding binding, std::stop_token stop) {
     cancelled(stop);
     close();
     socket_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -365,15 +382,23 @@ void Connection::open(Endpoint endpoint, Binding binding, std::stop_token stop,
                 socketError(L"绑定源地址失败 / Cannot bind source address");
         }
         const auto target = address(endpoint.ip, endpoint.port);
-        if (connect(socket_, reinterpret_cast<const sockaddr*>(&target), sizeof(target)) == SOCKET_ERROR) {
-            auto code = WSAGetLastError();
-            if (code != WSAEWOULDBLOCK) socketError(L"连接失败 / Connection failed", code);
-            ready(true, Clock::now() + timeout, stop);
-            int size = sizeof(code);
-            if (getsockopt(socket_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&code), &size) == SOCKET_ERROR)
-                socketError(L"读取连接结果失败 / Cannot read connection result");
-            if (code) socketError(L"连接失败 / Connection failed", code);
-        }
+        if (connect(socket_, reinterpret_cast<const sockaddr*>(&target), sizeof(target)) == 0) return true;
+        const auto code = WSAGetLastError();
+        if (code != WSAEWOULDBLOCK) socketError(L"连接失败 / Connection failed", code);
+        return false;
+    } catch (...) {
+        close();
+        throw;
+    }
+}
+void Connection::finishOpen(std::stop_token stop, std::chrono::milliseconds timeout) {
+    try {
+        ready(true, Clock::now() + timeout, stop);
+        int code{};
+        int size = sizeof(code);
+        if (getsockopt(socket_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&code), &size) == SOCKET_ERROR)
+            socketError(L"读取连接结果失败 / Cannot read connection result");
+        if (code) socketError(L"连接失败 / Connection failed", code);
     } catch (...) {
         close();
         throw;

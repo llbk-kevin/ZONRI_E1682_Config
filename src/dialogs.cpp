@@ -1,0 +1,165 @@
+#include "dialogs.hpp"
+#include "dialogs.h"
+#include "version.h"
+#include <shellapi.h>
+#include <array>
+#include <cwchar>
+
+namespace e1682 {
+namespace {
+struct Dialog {
+    bool en;
+    ScanSettings settings{};
+    Fields fields{};
+    AboutActions* actions{};
+    bool waiting{};
+    const wchar_t* tr(const wchar_t* zh, const wchar_t* english) const { return en ? english : zh; }
+};
+Dialog* context(HWND hwnd, UINT msg, LPARAM param) {
+    if (msg == WM_INITDIALOG) SetWindowLongPtrW(hwnd, DWLP_USER, param);
+    return reinterpret_cast<Dialog*>(GetWindowLongPtrW(hwnd, DWLP_USER));
+}
+void caption(HWND hwnd, int id, const wchar_t* text) { SetDlgItemTextW(hwnd, id, text); }
+void fillScan(HWND hwnd, const ScanSettings& settings) {
+    SetDlgItemInt(hwnd, IDC_WORKERS, settings.concurrency, FALSE);
+    SetDlgItemInt(hwnd, IDC_INTERVAL, settings.intervalMs, FALSE);
+}
+INT_PTR CALLBACK scanProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
+    const auto d = context(hwnd, msg, param);
+    if (!d) return FALSE;
+    if (msg == WM_INITDIALOG) {
+        SetWindowTextW(hwnd, d->tr(L"搜索参数", L"Search settings"));
+        caption(hwnd, IDC_LABEL1, d->tr(L"并发数（1–64）", L"Concurrent probes (1–64)"));
+        caption(hwnd, IDC_LABEL2, d->tr(L"发起间隔（14–1000 ms）", L"Start interval (14–1000 ms)"));
+        caption(hwnd, IDC_RECOMMENDED, d->tr(L"恢复推荐值", L"Use recommended"));
+        caption(hwnd, IDOK, d->tr(L"保存", L"Save"));
+        caption(hwnd, IDCANCEL, d->tr(L"取消", L"Cancel"));
+        fillScan(hwnd, d->settings);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND) {
+        switch (LOWORD(w)) {
+        case IDC_RECOMMENDED: fillScan(hwnd, {}); caption(hwnd, IDC_DIALOG_STATUS, L""); return TRUE;
+        case IDOK: {
+            BOOL a{}, b{};
+            ScanSettings value{GetDlgItemInt(hwnd, IDC_WORKERS, &a, FALSE),
+                               GetDlgItemInt(hwnd, IDC_INTERVAL, &b, FALSE)};
+            if (!a || !b || !value.valid()) {
+                caption(hwnd, IDC_DIALOG_STATUS, d->tr(L"请输入范围内的整数。", L"Enter integers within the indicated ranges."));
+                return TRUE;
+            }
+            d->settings = value;
+            EndDialog(hwnd, IDOK);
+            return TRUE;
+        }
+        case IDCANCEL: EndDialog(hwnd, IDCANCEL); return TRUE;
+        }
+    }
+    return FALSE;
+}
+INT_PTR CALLBACK restoreProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
+    const auto d = context(hwnd, msg, param);
+    if (!d) return FALSE;
+    if (msg == WM_INITDIALOG) {
+        SetWindowTextW(hwnd, d->tr(L"恢复默认设置", L"Restore default settings"));
+        caption(hwnd, IDC_LABEL1, d->tr(L"参数", L"Parameter"));
+        caption(hwnd, IDC_LABEL2, d->tr(L"恢复为", L"Restore to"));
+        const wchar_t* names[]{d->tr(L"IP 地址", L"IP address"), d->tr(L"端口", L"Port"),
+            d->tr(L"网关", L"Gateway"), d->tr(L"子网掩码", L"Subnet mask"), d->tr(L"MAC 地址", L"MAC address"),
+            d->tr(L"输入量程", L"Input range"), d->tr(L"采样率", L"Sample rate")};
+        for (int i = 0; i < 7; ++i) caption(hwnd, IDC_FIRST_FIELD+i, names[i]);
+        caption(hwnd, IDC_RANGE_TARGET, L"±10 V");
+        caption(hwnd, IDC_MAC_TARGET, d->tr(L"设备预存 MAC", L"Device's stored MAC"));
+        caption(hwnd, IDOK, d->tr(L"恢复所选", L"Restore selected"));
+        caption(hwnd, IDCANCEL, d->tr(L"取消", L"Cancel"));
+        EnableWindow(GetDlgItem(hwnd, IDOK), FALSE);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND) {
+        if (LOWORD(w) >= IDC_FIRST_FIELD && LOWORD(w) < IDC_FIRST_FIELD+7 && HIWORD(w) == BN_CLICKED) {
+            d->fields = 0;
+            for (int i = 0; i < 7; ++i)
+                if (IsDlgButtonChecked(hwnd, IDC_FIRST_FIELD+i) == BST_CHECKED) d->fields |= 1u << i;
+            EnableWindow(GetDlgItem(hwnd, IDOK), d->fields != 0);
+            return TRUE;
+        }
+        if ((LOWORD(w) == IDOK && d->fields) || LOWORD(w) == IDCANCEL) {
+            EndDialog(hwnd, LOWORD(w));
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+INT_PTR CALLBACK aboutProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
+    const auto d = context(hwnd, msg, param);
+    if (!d) return FALSE;
+    if (msg == WM_INITDIALOG) {
+        SetWindowTextW(hwnd, d->tr(L"关于", L"About"));
+        caption(hwnd, IDC_VERSION, d->tr(L"E1682 配置工具  v" E1682_VERSION_W, L"E1682 Configuration  v" E1682_VERSION_W));
+        caption(hwnd, IDC_REPOSITORY, d->tr(L"GitHub 仓库", L"GitHub repository"));
+        caption(hwnd, IDC_UPDATE, d->tr(L"检查更新", L"Check for updates"));
+        caption(hwnd, IDOK, d->tr(L"关闭", L"Close"));
+        return TRUE;
+    }
+    if (msg == WM_COMMAND) {
+        switch (LOWORD(w)) {
+        case IDC_REPOSITORY:
+            if (!d->actions->open(hwnd, repositoryUrl)) caption(hwnd, IDC_DIALOG_STATUS, d->tr(L"无法打开浏览器", L"Could not open browser"));
+            return TRUE;
+        case IDC_UPDATE:
+            if (d->waiting) return TRUE;
+            if (!d->actions->result.valid() || d->actions->result.wait_for(0ms) == std::future_status::ready)
+                d->actions->result = std::async(std::launch::async, d->actions->check);
+            d->waiting = true;
+            caption(hwnd, IDC_DIALOG_STATUS, d->tr(L"正在检查…", L"Checking…"));
+            EnableWindow(GetDlgItem(hwnd, IDC_UPDATE), FALSE);
+            SetTimer(hwnd, 1, 100, nullptr);
+            return TRUE;
+        case IDOK: case IDCANCEL: EndDialog(hwnd, IDOK); return TRUE;
+        }
+    }
+    if (msg == WM_TIMER && w == 1 && d->waiting && d->actions->result.wait_for(0ms) == std::future_status::ready) {
+        KillTimer(hwnd, 1);
+        d->waiting = false;
+        EnableWindow(GetDlgItem(hwnd, IDC_UPDATE), TRUE);
+        UpdateResult result;
+        try { result = d->actions->result.get(); } catch (...) {}
+        std::wstring status;
+        switch (result.state) {
+        case UpdateState::current: status = d->tr(L"已是最新版", L"You have the latest version"); break;
+        case UpdateState::ahead: status = d->tr(L"本地版本高于最新正式版 ", L"Local version is newer than ") + result.tag; break;
+        case UpdateState::newer:
+            status = d->tr(L"发现新版 ", L"New version ") + result.tag;
+            if (!d->actions->open(hwnd, std::wstring(repositoryUrl) + L"/releases/tag/" + result.tag))
+                status += d->tr(L"，无法打开浏览器", L", browser could not open");
+            break;
+        default: status = d->tr(L"检查失败，请重试", L"Update check failed. Try again."); break;
+        }
+        caption(hwnd, IDC_DIALOG_STATUS, status.c_str());
+        return TRUE;
+    }
+    return FALSE;
+}
+}
+bool scanDialog(HWND owner, bool en, ScanSettings& settings) {
+    Dialog data{en, settings};
+    if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_SCAN), owner, scanProc,
+                        reinterpret_cast<LPARAM>(&data)) != IDOK) return false;
+    settings = data.settings;
+    return true;
+}
+Fields restoreDialog(HWND owner, bool en) {
+    Dialog data{en};
+    return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_RESTORE), owner, restoreProc,
+                           reinterpret_cast<LPARAM>(&data)) == IDOK ? data.fields : 0;
+}
+bool openBrowser(HWND owner, const std::wstring& url) {
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(owner, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+}
+void aboutDialog(HWND owner, bool en, AboutActions& actions) {
+    Dialog data{en};
+    data.actions = &actions;
+    DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_ABOUT), owner, aboutProc,
+                    reinterpret_cast<LPARAM>(&data));
+}
+}
