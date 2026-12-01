@@ -78,6 +78,16 @@ void Session::state(Phase phase, std::wstring text) {
 }
 void Session::snapshot(const Info& info, Fields applied) {
     last_ = info;
+    {
+        std::scoped_lock lock(endpointMutex_);
+        Target target = active_;
+        target.adapter = sessionAdapter_;
+        const bool unverifiedMove = pending_ && previous_ && pendingBoard_ &&
+            previous_->endpoint != pending_->endpoint && target.endpoint == pending_->endpoint &&
+            !verified(*pendingBoard_, info);
+        if (unverifiedMove) verifiedHit_.reset();
+        else verifiedHit_ = Hit{std::move(target), info};
+    }
     Event event{};
     event.kind = EventKind::snapshot;
     event.info = info;
@@ -96,7 +106,7 @@ void Session::disconnect() {
     connection_.close();
     lease_.release();
     online_ = false;
-    { std::scoped_lock lock(endpointMutex_); reserved_.clear(); }
+    { std::scoped_lock lock(endpointMutex_); reserved_.clear(); verifiedHit_.reset(); }
     last_.reset();
 }
 void Session::fail(const std::wstring& message) {
@@ -153,6 +163,13 @@ void Session::open(const Target& target, std::stop_token stop) {
     }
     if (openDevice_) openDevice_(connection_, target.endpoint, binding_, stop);
     else connection_.open(target.endpoint, binding_, stop);
+    sessionAdapter_ = target.adapter;
+    if (!binding_.index) {
+        const Ip source = connection_.localIp();
+        for (const auto& a : adapters()) {
+            if (a.binding.source == source) { sessionAdapter_ = a; break; }
+        }
+    }
 }
 std::vector<Subnet> recommendedSubnets(Ip local) {
     std::vector<Subnet> ranges{{0xc0a80000, 24}, {0xc0a80100, 24}};
@@ -177,7 +194,33 @@ void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet>
         ScanProgress progress;
         for (auto subnet : ranges) progress.total += subnet.last() - subnet.first() + 1;
         std::mutex reportMutex;
+        std::set<Ip> reported;
+        auto publish = [&](Hit hit) {
+            if (!reported.insert(hit.target.endpoint.ip).second) return;
+            Event event{};
+            event.kind = EventKind::hit;
+            event.hit = std::move(hit);
+            emit(std::move(event));
+            ++progress.found;
+        };
         auto report = [&] {
+            std::optional<Hit> live;
+            {
+                std::scoped_lock lock(endpointMutex_);
+                if (verifiedHit_ && verifiedHit_->target.endpoint.port == port &&
+                    verifiedHit_->target.adapter.key == adapter.key &&
+                    verifiedHit_->target.adapter.binding.index == adapter.binding.index &&
+                    !reported.contains(verifiedHit_->target.endpoint.ip)) live = verifiedHit_;
+            }
+            if (live) {
+                const Ip ip = live->target.endpoint.ip;
+                for (const auto& range : ranges) {
+                    if (ip < range.first() || ip > range.last()) continue;
+                    live->target.subnet = range;
+                    publish(std::move(*live));
+                    break;
+                }
+            }
             Event event{};
             event.kind = EventKind::progress;
             event.progress = progress;
@@ -252,13 +295,7 @@ void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet>
                         }
                         if (stop.stop_requested()) return;
                         std::scoped_lock lock(reportMutex);
-                        if (found) {
-                            Event hit{};
-                            hit.kind = EventKind::hit;
-                            hit.hit = Hit{{{ip, port}, adapter, subnet}, *found};
-                            emit(std::move(hit));
-                            ++progress.found;
-                        }
+                        if (found) publish(Hit{{{ip, port}, adapter, subnet}, *found});
                         ++progress.checked;
                         report();
                     }
@@ -298,6 +335,7 @@ void Session::finishRestart(std::stop_token stop) {
         }
     }
     reserve(target.endpoint, true, stop);
+    { std::scoped_lock lock(endpointMutex_); verifiedHit_.reset(); }
     state(Phase::restarting, L"设备正在重启 / Device restarting");
     connection_.restart(stop);
     online_ = false;
@@ -332,7 +370,7 @@ void Session::finishRestart(std::stop_token stop) {
 void Session::execute(const Job& job, std::stop_token stop) {
     if (job.action == Action::connect) {
         disconnect();
-        state(Phase::busy, L"正在连接 / Connecting");
+        state(Phase::connecting, L"正在连接 / Connecting");
         // The board accepts one effective client. Give its previous probe or
         // user session time to close before starting another handshake.
         Info info;

@@ -204,6 +204,15 @@ std::vector<Adapter> adapters() {
     });
     return all;
 }
+int adapterIndex(std::span<const Adapter> options, const std::wstring& key, Ip source) {
+    int fallback = -1;
+    for (int i = 0; i < static_cast<int>(options.size()); ++i) {
+        if (options[i].key != key) continue;
+        if (options[i].binding.source == source) return i;
+        if (fallback < 0) fallback = i;
+    }
+    return fallback;
+}
 bool specificRoute(Ip target, NET_IFINDEX index) {
     SOCKADDR_INET destination{}, source{};
     destination.Ipv4 = address(target);
@@ -390,6 +399,11 @@ bool Connection::startOpen(Endpoint endpoint, Binding binding, std::stop_token s
         close();
         throw;
     }
+}
+Ip Connection::localIp() const {
+    sockaddr_in local{};
+    int size = sizeof(local);
+    return getsockname(socket_, reinterpret_cast<sockaddr*>(&local), &size) == 0 ? ntohl(local.sin_addr.s_addr) : 0;
 }
 void Connection::finishOpen(std::stop_token stop, std::chrono::milliseconds timeout) {
     try {

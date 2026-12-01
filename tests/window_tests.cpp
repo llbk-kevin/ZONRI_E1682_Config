@@ -173,23 +173,29 @@ void checkLayout(HWND w, HWND list, int dpi) {
     const int gap = MulDiv(4, dpi, 96);
     check(r(100).top - r(202).bottom >= gap && r(101).top - r(203).bottom >= gap &&
           r(103).top - r(205).bottom >= gap, "label covers top of input");
+    check(r(103).top == r(100).top && r(103).bottom == r(100).bottom &&
+          r(103).top == r(101).top && r(103).bottom == r(101).bottom, "search port differs from closed combo");
     check(r(103).right == r(106).right && !(GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE), "search port placement");
     check(r(103).left-r(101).right <= MulDiv(13,dpi,96), "phantom custom subnet gap");
+    check(r(107).right < r(108).left && r(108).right < r(109).left && r(109).top==r(108).top,
+          "connection actions must share the endpoint row");
+    for (int id : {133,134}) check(std::abs((r(id).right-r(id).left)-(r(109).right-r(109).left))<=1 &&
+          std::abs((r(id).bottom-r(id).top)-(r(109).bottom-r(109).top))<=1,"equal maintenance buttons");
     auto first = r(116);
     for (int field=117;field<=120;++field) {
         auto row = r(field);
         check(row.left==first.left && row.right==first.right && row.top>r(field-1).top, "network field grid");
     }
     check(r(122).left==first.left && r(122).right==first.right, "network apply alignment");
-    check(r(107).top==r(108).top && std::abs((r(108).right-r(107).left) -
+    check(r(107).top==r(108).top && std::abs((r(109).right-r(107).left) -
           (first.right-r(208).left))<=2, "unequal connection and settings columns");
-    check(r(125).right < r(126).left && r(126).right==r(108).right && r(128).right==first.right &&
+    check(r(125).right < r(126).left && r(126).right==r(109).right && r(128).right==first.right &&
           r(126).top==r(128).top && r(127).right<r(128).left, "sampling grid");
     auto box = GetDlgItem(w,101);
     SendMessageW(box, CB_SETCURSEL, 2, 0);
     SendMessageW(w, WM_COMMAND, MAKEWPARAM(101,CBN_SELCHANGE), reinterpret_cast<LPARAM>(box));
     check((GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE) && r(101).right<r(102).left &&
-          r(102).right<r(103).left && r(204).bottom+gap<=r(102).top, "custom subnet row");
+          r(102).right<r(103).left && r(102).top==r(101).top && r(102).bottom==r(101).bottom && r(204).bottom+gap<=r(102).top, "custom subnet row");
     SendMessageW(box, CB_SETCURSEL, 0, 0);
     SendMessageW(w, WM_COMMAND, MAKEWPARAM(101,CBN_SELCHANGE), reinterpret_cast<LPARAM>(box));
     check(!(GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE), "custom field not hidden");
@@ -200,11 +206,14 @@ void checkLayout(HWND w, HWND list, int dpi) {
         return total<=c.right && total>=c.right-2 && !(GetWindowLongW(list,GWL_STYLE)&WS_HSCROLL);
     }, "horizontal list scrollbar or unfilled columns");
     std::cout << "DPI " << dpi << " filter gaps " << r(100).top-r(202).bottom << "/"
-              << r(101).top-r(203).bottom << " px, column widths " << r(108).right-r(107).left
+              << r(101).top-r(203).bottom << " px, column widths " << r(109).right-r(107).left
               << "/" << first.right-r(208).left << " px\n";
 }
 void exercise(HWND w) {
     check(text(w,109)==L"连接" && GetMenuItemCount(GetMenu(w))==3, "Chinese startup and native menu");
+    check(GetMenuItemCount(GetSubMenu(GetMenu(w), 0)) == 2, "settings menu items");
+    for (int id : {103, 108, 117})
+        check((GetWindowLongW(GetDlgItem(w, id), GWL_STYLE) & ES_NUMBER) != 0, "numeric port style");
     checkIcons(w);
     HWND list = GetDlgItem(w,106);
     for (int i = 0; i < 22; ++i) {
@@ -270,6 +279,39 @@ void exercise(HWND w) {
     { std::scoped_lock lock(urlMutex); check(openedUrl==repositoryUrl,"repository URL"); }
     command(dialog,IDOK);
     wait([&]{return !IsWindow(dialog);},"close About");
+    SendMessageW(w, WM_COMMAND, 504, 0);
+    check(SendDlgItemMessageW(w, 100, CB_GETCOUNT, 0, 0) >= 0, "adapter refresh");
+    SetWindowTextW(GetDlgItem(w, 107), L"bad-ip");
+    SendMessageW(w, WM_COMMAND, 109, 0);
+    check(text(w, 112).find(L"IPv4") != std::wstring::npos, "invalid host error status");
+    SetWindowTextW(GetDlgItem(w, 107), L"192.168.1.250");
+}
+void exerciseScan(HWND owner) {
+    ScanSettings settings{48, 14};
+    std::atomic<bool> passed{};
+    std::jthread tester([&] {
+        HWND dlg{};
+        try {
+            wait([&]{ return (dlg = find(L"#32770", IDC_WORKERS)) && !text(dlg, IDC_RECOMMENDED).empty(); }, "scan startup");
+            checkIcons(dlg);
+            checkCentered(owner, dlg);
+            if (screenshots) saveWindow(dlg, L"scan-zh");
+            SetDlgItemTextW(dlg, IDC_WORKERS, L"0");
+            SendDlgItemMessageW(dlg, IDOK, BM_CLICK, 0, 0);
+            wait([&]{ return !text(dlg, IDC_DIALOG_STATUS).empty(); }, "scan validation error");
+            SetDlgItemTextW(dlg, IDC_WORKERS, L"32");
+            wait([&]{ return text(dlg, IDC_DIALOG_STATUS).empty(); }, "scan status cleared on edit");
+            SendDlgItemMessageW(dlg, IDC_RECOMMENDED, BM_CLICK, 0, 0);
+            check(text(dlg, IDC_WORKERS) == L"48" && text(dlg, IDC_INTERVAL) == L"14", "scan recommended values");
+            SetDlgItemTextW(dlg, IDC_WORKERS, L"24");
+            SetDlgItemTextW(dlg, IDC_INTERVAL, L"30");
+            passed = true;
+        } catch (const std::exception& e) { std::cerr << e.what() << '\n'; }
+        if (dlg) command(dlg, passed ? IDOK : IDCANCEL);
+    });
+    const bool ok = scanDialog(owner, false, settings);
+    tester.join();
+    check(passed && ok && settings.concurrency == 24 && settings.intervalMs == 30, "scan dialog save");
 }
 void exerciseRestore(HWND owner, bool english, bool apply, int dpi = 0) {
     std::atomic<bool> passed{};
@@ -306,11 +348,14 @@ void exerciseRestore(HWND owner, bool english, bool apply, int dpi = 0) {
             }
             auto click=[&](int id){SendDlgItemMessageW(dlg,id,BM_CLICK,0,0);};
             click(IDC_FIRST_FIELD+4);
-            check(selected()==16 && IsWindowEnabled(GetDlgItem(dlg,IDOK)),"single restore");
+            check(selected()==16 && IsWindowEnabled(GetDlgItem(dlg,IDOK)) &&
+                  text(dlg,IDOK)==(english?L"Restore selected (1)":L"恢复所选 (1)"),"single restore");
             click(IDC_SELECT_ALL);
-            check(selected()==127 && text(dlg,IDC_SELECT_ALL)==(english?L"Clear all":L"取消全选"),"partial to all");
+            check(selected()==127 && text(dlg,IDC_SELECT_ALL)==(english?L"Clear all":L"取消全选") &&
+                  text(dlg,IDOK)==(english?L"Restore selected (7)":L"恢复所选 (7)"),"partial to all");
             click(IDC_SELECT_ALL);
-            check(selected()==0 && !IsWindowEnabled(GetDlgItem(dlg,IDOK)),"all to none");
+            check(selected()==0 && !IsWindowEnabled(GetDlgItem(dlg,IDOK)) &&
+                  text(dlg,IDOK)==(english?L"Restore selected":L"恢复所选"),"all to none");
             click(IDC_SELECT_ALL);
             passed=true;
         } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';}
@@ -351,6 +396,7 @@ int main() {
         resources();
         HWND owner=CreateWindowExW(0,L"STATIC",L"",WS_OVERLAPPEDWINDOW,100,100,760,500,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
         check(owner!=nullptr,"restore fixture window");
+        exerciseScan(owner);
         exerciseRestore(owner,false,false);
         MONITORINFO info{};
         info.cbSize=sizeof(info);

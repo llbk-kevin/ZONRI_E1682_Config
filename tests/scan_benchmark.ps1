@@ -64,7 +64,7 @@ try {
             [pscustomobject]@{Round=$round;Workers=$preset[0];IntervalMs=$preset[1];ScanMs=[math]::Round($elapsed,1);
                 FoundMs=[math]::Round($first,1);UiP95Ms=[math]::Round($sorted[[math]::Ceiling($sorted.Count*.95)-1],2);
                 MaxPollMs=[math]::Round(($gaps|Measure-Object -Maximum).Maximum,1)} | ConvertTo-Json -Compress
-            Click 110
+            Click 109
             Wait-Until {(Text 112) -match 'Disconnected'} 'Disconnect'
             Start-Sleep -Milliseconds 700
         }

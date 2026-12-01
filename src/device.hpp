@@ -73,6 +73,7 @@ bool validDeviceIp(Ip ip);
 bool validNetwork(const Network& value, bool allowOffSubnetGateway = false);
 Ip prefixMask(unsigned prefix);
 std::vector<Adapter> adapters();
+int adapterIndex(std::span<const Adapter> options, const std::wstring& key, Ip source);
 bool specificRoute(Ip target, NET_IFINDEX index);
 bool occupiedOnLink(Ip target, Binding binding, const Mac& own);
 std::wstring systemError(DWORD code);
@@ -125,6 +126,7 @@ public:
               std::chrono::milliseconds timeout = 1500ms);
     // True means the nonblocking connect completed immediately.
     bool startOpen(Endpoint endpoint, Binding binding, std::stop_token stop);
+    Ip localIp() const;
     void finishOpen(std::stop_token stop, std::chrono::milliseconds timeout);
     void close() noexcept;
     void send(const Bytes& frame, std::stop_token stop);

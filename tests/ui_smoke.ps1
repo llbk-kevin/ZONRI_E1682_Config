@@ -8,16 +8,49 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot "win32.ps1")
+function Check-ConnectedSearch {
+    [E1682Smoke]::Select($window,101,1)
+    Click 104
+    Wait-Until { (Text 104) -eq 'Stop search' -and [E1682Smoke]::ListCount($window) -ge 1 } 'Live board missing during rescan'
+    Wait-Until { (Text 104) -eq 'Search' -and (Text 131) -match '254 / 254' } 'Local subnet scan did not complete' 35
+    if ((Text 131) -notmatch 'Found\s+1$' -or [E1682Smoke]::ListCount($window) -ne 1) { throw 'Live board count differs from list' }
+    Write-Output ("Connected rescan: " + (Text 131))
+}
+$cueErrors = [Collections.Generic.List[string]]::new()
+function Check-Cue([bool]$Pending) {
+    $colors = [Collections.Generic.HashSet[int]]::new()
+    $until = [DateTime]::UtcNow.AddMilliseconds($(if ($Pending) {2050} else {150}))
+    do {
+        [void]$colors.Add([E1682Smoke]::ButtonEdge($window))
+        Start-Sleep -Milliseconds 90
+    } until ([DateTime]::UtcNow -ge $until)
+    $animated = [E1682Smoke]::AnimatedCue()
+    Write-Output ("Restart cue pending=$Pending animated=$animated colors=" + (($colors | ForEach-Object { '{0:X6}' -f $_ }) -join ','))
+    if ($colors.Contains(-1) -or ($Pending -and $animated -and !($colors.Contains(0xb04c00) -and $colors.Contains(0xd78624))) -or
+        ($Pending -and !$animated -and $colors.Count -ne 1) -or (!$Pending -and ($colors.Contains(0xb04c00) -or $colors.Contains(0xd78624)))) {
+        $cueErrors.Add("Unexpected border for pending=$Pending")
+    }
+}
 function Apply-Address([string]$Address) {
     Write-Output "Staging network destination $Address"
     Field 116 $Address
     Click 122
     Wait-Until { (Text 122) -eq 'Restart to apply' } 'Network settings were not staged'
     if ((Text 107) -eq $Address) { throw 'Connection endpoint changed before restart' }
+    Check-Cue $true
+    $oldEndpoint = Text 107
+    Click 109
+    Wait-Until { (Text 109) -eq 'Connect' } 'Pending disconnect failed'
+    Check-Cue $false
+    Field 107 $oldEndpoint
+    Click 109
+    Wait-Until { (Text 122) -eq 'Restart to apply' } 'Reconnect lost staged settings'
+    Check-Cue $true
     Write-Output "Restarting at $Address"
     Click 122
     Wait-Until { (Text 107) -eq $Address } 'Manual target did not switch immediately'
     Wait-Until { (Text 112) -match 'verified after restart' } 'Restart verification failed' 30
+    Check-Cue $false
     if ((Text 116) -ne $Address -or (Text 108) -ne (Text 117)) { throw 'Form and connection endpoint differ' }
 }
 $launch = @{FilePath=(Resolve-Path -LiteralPath $Exe).Path; WindowStyle='Hidden'; PassThru=$true}
@@ -29,6 +62,7 @@ try {
     if (!$app.WaitForInputIdle(6000)) { throw 'Window did not reach input idle' }
     $window = [E1682Smoke]::Find($app.Id)
     if ($window -eq [IntPtr]::Zero) { throw 'Main window was not created' }
+    [void][E1682Smoke]::ShowWindow($window,4)
     if ((Text 109) -eq 'Connect') { throw 'Startup language must be Chinese' }
     if ([E1682Smoke]::GetMenuItemCount([E1682Smoke]::GetMenu($window)) -ne 3) { throw 'Native menu missing' }
     Click 501
@@ -39,7 +73,22 @@ try {
     Write-Output "Opening discovered endpoint"
     [E1682Smoke]::DoubleClickFirst($window)
     Wait-Until { (Text 112) -eq 'Connected' } 'Double-click during search failed'
+    if ((Text 109) -ne 'Disconnect') { throw 'Connection toggle did not switch to Disconnect' }
     if ((Text 107) -ne $DeviceIp -or (Text 108) -ne [string]$DevicePort) { throw 'Unexpected hardware target' }
+    $originalValue = Text 116
+    Field 116 'invalid'
+    Click 122
+    Wait-Until { (Text 112) -match 'Check the IP' } 'Network validation error missing'
+    Check-Cue $false
+    Field 116 $originalValue
+    $originalMac = Text 120
+    Field 120 ($originalMac.ToLowerInvariant().Replace(':','-'))
+    $octets = (Text 116).Split('.')
+    $octets[3] = $octets[3].PadLeft(3,'0')
+    Field 116 ($octets -join '.')
+    if ([E1682Smoke]::IsWindowEnabled([E1682Smoke]::GetDlgItem($window,122))) {throw 'Equivalent IP or MAC marked dirty'}
+    $rateValue = Text 127
+    if ($rateValue -notmatch '\.') { Field 127 ($rateValue + '.0') }
     $reading = Text 114
     Field 127 '62.5'
     Click 500
@@ -57,15 +106,16 @@ try {
     }
     Click 104
     Wait-Until { (Text 131) -match 'Stopped' } 'Scan cancellation did not preserve progress'
-    if ((Text 112) -ne 'Connected') { throw 'Scan cancellation disconnected the board' }
+    if ((Text 109) -ne 'Disconnect') { throw 'Scan cancellation disconnected the board' }
     Write-Output ("Scan stopped with device still connected: " + (Text 131))
-    Click 110
+    Click 109
     Wait-Until { (Text 112) -match 'Disconnected' } 'Disconnect failed'
     $padded = ($DeviceIp.Split('.')[0..2] -join '.') + '.' + $DeviceIp.Split('.')[3].PadLeft(3,'0')
     Field 107 $padded
     Click 109
     Wait-Until { (Text 112) -eq 'Connected' } 'Padded manual connection failed'
     if ((Text 107) -ne $DeviceIp -or (Text 116) -ne $DeviceIp) { throw 'Canonical endpoint mismatch' }
+    Check-ConnectedSearch
     Click 134
     Wait-Until { [E1682Smoke]::Dialog($app.Id,620) -ne [IntPtr]::Zero } 'Restore dialog did not open'
     $dlg = [E1682Smoke]::Dialog($app.Id,620)
@@ -88,15 +138,16 @@ try {
     if ($AlternateIp) {
         try {
             Apply-Address $AlternateIp
-            Click 110
+            Check-ConnectedSearch
+            Click 109
             Wait-Until { (Text 112) -match 'Disconnected' } 'Disconnect at new IP failed'
             [E1682Smoke]::DoubleClickFirst($window)
             Wait-Until { (Text 112) -eq 'Connected' -and (Text 107) -eq $AlternateIp } 'Result retained stale IP'
         } finally {
             if ((Text 107) -eq $AlternateIp) {
                 if ((Text 112) -notmatch 'Connected|verified after restart') {
-                    Click 110
-                    Start-Sleep -Milliseconds 900
+                    if ((Text 109) -ne 'Connect') { Click 109 }
+                    Wait-Until { (Text 109) -eq 'Connect' } 'Recovery button did not return to Connect' 25
                     Field 107 $AlternateIp
                     Click 109
                     Wait-Until { (Text 112) -eq 'Connected' } 'Recovery connection to temporary address failed' 15
@@ -106,6 +157,7 @@ try {
         }
         Write-Output "Verified two-click migration, result selection, and restoration to $DeviceIp"
     }
+    if ($cueErrors.Count) { throw ($cueErrors -join ', ') }
     Write-Output 'Win32 discovery, concurrent connection, language switch, dirty fields and decimal parsing passed'
 }
 finally {
