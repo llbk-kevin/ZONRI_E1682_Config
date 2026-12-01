@@ -28,6 +28,8 @@ Session::Session(bool elevated, std::function<void()> notify)
       thread_([this](std::stop_token stop) { run(stop); }) {}
 
 Session::~Session() {
+    stopScan();
+    if (scanner_.joinable()) scanner_.join();
     thread_.request_stop();
     cancel();
     signal_.notify_all();
@@ -86,7 +88,7 @@ void Session::disconnect() {
     connection_.close();
     lease_.release();
     online_ = false;
-    canWrite_ = false;
+    { std::scoped_lock lock(endpointMutex_); reserved_.clear(); }
     last_.reset();
 }
 void Session::fail(const std::wstring& message) {
@@ -123,8 +125,7 @@ void Session::run(std::stop_token stop) {
             disconnect();
         } catch (const Failure& error) {
             auto message = error.message;
-            if (pending_)
-                message += L"。请检查新旧地址 / Check both endpoints";
+
             fail(message);
         } catch (const std::exception&) {
             fail(L"发生内部错误 / Internal error");
@@ -135,6 +136,7 @@ void Session::run(std::stop_token stop) {
 void Session::open(const Target& target, std::stop_token stop) {
     connection_.close();
     lease_.release();
+    reserve(target.endpoint, false, stop);
     binding_ = target.adapter.binding;
     if (needsAlias(target)) {
         if (!elevated_)
@@ -143,48 +145,113 @@ void Session::open(const Target& target, std::stop_token stop) {
     }
     connection_.open(target.endpoint, binding_, stop);
 }
-void Session::scan(const Target& target, std::stop_token stop) {
-    Binding binding = target.adapter.binding;
-    TemporaryAddress temporary;
-    if (needsAlias(target)) {
-        if (!elevated_)
-            throw Failure{L"请打开跨网段窗口后再搜索 / Open the cross-subnet window to search"};
-        binding = temporary.acquire(target.adapter, target.subnet, 0, stop);
-    }
-    std::atomic<Ip> next{target.subnet.first()};
-    std::atomic<unsigned> count{};
-    const auto last = target.subnet.last();
-    std::vector<std::jthread> probes;
-    for (unsigned i = 0; i < 16; ++i) {
-        probes.emplace_back([&, stop] {
-            while (!stop.stop_requested()) {
-                const auto ip = next.fetch_add(1);
-                if (ip > last) return;
-                if (ip == binding.source) continue;
-                const Endpoint endpoint{ip, target.endpoint.port};
-                try {
-                    Connection probe;
-                    probe.open(endpoint, binding, stop, 650ms);
-                    const auto data = probe.info(stop, 750ms);
-                    if (data.network.endpoint != endpoint || !probe.echo(stop)) continue;
-                    ++count;
-                    Event event{};
-                    event.kind = EventKind::hit;
-                    event.hit = Hit{{endpoint, target.adapter, target.subnet}, data};
-                    emit(std::move(event));
-                } catch (const Cancelled&) {
-                    return;
-                } catch (const Failure&) {
-                    // A candidate may be offline or speak another protocol.
-                }
-            }
-        });
-    }
-    probes.clear();
-    if (stop.stop_requested()) throw Cancelled{};
-    state(Phase::offline, L"搜索完成 · " + std::to_wstring(count.load()) +
-                         L" 台设备 / Search complete");
+std::vector<Subnet> recommendedSubnets(Ip local) {
+    std::vector<Subnet> ranges{{0xc0a80000, 24}, {0xc0a80100, 24}};
+    if (ranges[1].contains(local)) std::swap(ranges[0], ranges[1]);
+    return ranges;
 }
+
+void Session::reserve(Endpoint endpoint, bool additional, std::stop_token stop) {
+    std::unique_lock lock(endpointMutex_);
+    if (!additional) reserved_.clear();
+    reserved_.insert(endpoint.ip);
+    if (!endpointFree_.wait(lock, stop, [&] { return !probing_.contains(endpoint.ip); }))
+        throw Cancelled{};
+}
+
+void Session::stopScan() { scanner_.request_stop(); }
+
+void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet> ranges) {
+    // The UI starts another scan only after receiving the preceding final event.
+    scanner_ = std::jthread([this, adapter, port, ranges = std::move(ranges)](std::stop_token stop) {
+        ScanProgress progress;
+        for (auto subnet : ranges) progress.total += subnet.last() - subnet.first() + 1;
+        std::mutex reportMutex;
+        auto report = [&] {
+            Event event{};
+            event.kind = EventKind::progress;
+            event.progress = progress;
+            emit(std::move(event));
+        };
+        report();
+        std::mutex pacing;
+        auto nextStart = Clock::now();
+        for (auto subnet : ranges) {
+            if (stop.stop_requested()) break;
+            Binding binding = adapter.binding;
+            TemporaryAddress lease;
+            try {
+                if (needsAlias({{subnet.first(), port}, adapter, subnet})) {
+                    if (!elevated_) throw Failure{L"需要跨网段窗口 / Open Cross-subnet"};
+                    binding = lease.acquire(adapter, subnet, 0, stop);
+                }
+            } catch (const Cancelled&) {
+                break;
+            } catch (const Failure& error) {
+                progress.skipped.emplace_back(subnet, error.message);
+                continue;
+            }
+            std::atomic<Ip> next{subnet.first()};
+            std::vector<std::jthread> probes;
+            for (int i = 0; i < 16; ++i) {
+                probes.emplace_back([&, stop] {
+                    while (!stop.stop_requested()) {
+                        const auto ip = next.fetch_add(1);
+                        if (ip > subnet.last()) return;
+                        bool claimed = false;
+                        std::optional<Info> found;
+                        try {
+                            if (ip != binding.source && ip != adapter.binding.source) {
+                                {
+                                    std::unique_lock slot(pacing);
+                                    pause(stop, std::chrono::ceil<std::chrono::milliseconds>(nextStart - Clock::now()));
+                                    std::scoped_lock lock(endpointMutex_);
+                                    if (!reserved_.contains(ip)) {
+                                        probing_.insert(ip);
+                                        claimed = true;
+                                        nextStart = Clock::now() + 42ms;
+                                    }
+                                }
+                                if (claimed) {
+                                    Connection probe;
+                                    probe.open({ip, port}, binding, stop, 650ms);
+                                    auto info = probe.info(stop, 750ms);
+                                    if (info.network.endpoint == Endpoint{ip, port} && probe.echo(stop))
+                                        found = info;
+                                }
+                            }
+                        } catch (const Cancelled&) {
+                            // Release the reservation before waking a waiting device session.
+                        } catch (const Failure&) {
+                            // Offline addresses and other TCP services are ordinary misses.
+                        }
+                        if (claimed) {
+                            std::scoped_lock lock(endpointMutex_);
+                            probing_.erase(ip);
+                            endpointFree_.notify_all();
+                        }
+                        if (stop.stop_requested()) return;
+                        std::scoped_lock lock(reportMutex);
+                        if (found) {
+                            Event hit{};
+                            hit.kind = EventKind::hit;
+                            hit.hit = Hit{{{ip, port}, adapter, subnet}, *found};
+                            emit(std::move(hit));
+                            ++progress.found;
+                        }
+                        ++progress.checked;
+                        report();
+                    }
+                });
+            }
+            probes.clear();
+        }
+        progress.finished = true;
+        progress.stopped = stop.stop_requested();
+        report();
+    });
+}
+
 void Session::finishRestart(std::stop_token stop) {
     const auto before = *last_;
     Target target = active_;
@@ -195,10 +262,12 @@ void Session::finishRestart(std::stop_token stop) {
             target.subnet = {target.endpoint.ip & prefixMask(prefix), prefix};
         }
     }
+    reserve(target.endpoint, true, stop);
     state(Phase::restarting, L"设备正在重启 / Device restarting");
     connection_.restart(stop);
     online_ = false;
     pause(stop, 5s);
+    std::wstring lastFailure;
     const auto deadline = Clock::now() + 15s;
     while (Clock::now() < deadline) {
         try {
@@ -216,28 +285,34 @@ void Session::finishRestart(std::stop_token stop) {
                 state(Phase::ready, L"重启后读回已验证 / Readback verified after restart");
                 return;
             }
-        } catch (const Failure&) {
-            // The device can still be starting up at the new endpoint.
+            lastFailure = L"重连后身份或配置不符 / Identity or settings mismatch";
+        } catch (const Failure& error) {
+            lastFailure = error.message;
         }
         connection_.close();
         pause(stop, 600ms);
     }
-    throw Failure{L"重启后无法验证 " + formatEndpoint(target.endpoint) + L" / Restart verification failed"};
+    throw Failure{lastFailure.empty() ? L"重启验证超时 / Restart verification timed out" : lastFailure};
 }
 void Session::execute(const Job& job, std::stop_token stop) {
-    if (job.action == Action::scan) {
-        disconnect();
-        state(Phase::busy, L"正在搜索 / Searching");
-        scan(job.target, stop);
-        return;
-    }
     if (job.action == Action::connect) {
         disconnect();
         state(Phase::busy, L"正在连接 / Connecting");
-        open(job.target, stop);
-        auto info = connection_.info(stop);
+        // The board accepts one effective client. Give its previous probe or
+        // user session time to close before starting another handshake.
+        Info info;
+        for (unsigned attempt = 0; ; ++attempt) {
+            pause(stop, attempt == 0 ? 250ms : 650ms);
+            try {
+                open(job.target, stop);
+                info = connection_.info(stop);
+                break;
+            } catch (const Failure&) {
+                connection_.close();
+                if (attempt == 2) throw;
+            }
+        }
         active_ = job.target;
-        canWrite_ = info.verifiedHardware() || job.allowUnverified;
         online_ = true;
         snapshot(info);
         if (pending_ && pendingBoard_ && job.target.endpoint == pending_->endpoint &&
@@ -253,8 +328,7 @@ void Session::execute(const Job& job, std::stop_token stop) {
             state(Phase::restartPending, L"另一台板卡的变更待验证 / Another board has pending settings");
         } else {
             state(pending_ ? Phase::restartPending : Phase::ready,
-                  pending_ ? restartPending : (canWrite_ ? connected :
-                  L"硬件标识待确认，当前只读 / Unverified hardware, read only"));
+                  pending_ ? restartPending : connected);
         }
         return;
     }
@@ -264,8 +338,6 @@ void Session::execute(const Job& job, std::stop_token stop) {
         snapshot(connection_.info(stop));
         return;
     }
-    if (!canWrite_)
-        throw Failure{L"请确认设备硬件标识 / Confirm the device hardware first"};
     if (job.action == Action::restart) {
         if (pendingBoard_ && !matchesBoard(*pendingBoard_, *last_, pendingBoard_->network.mac)) {
             state(Phase::restartPending, L"请连接原板卡后重启 / Connect to the original board before restarting");
@@ -300,6 +372,7 @@ void Session::execute(const Job& job, std::stop_token stop) {
         state(Phase::ready, L"目标 IP 已被使用 / Target IP is already in use");
         return;
     }
+    reserve(desired.endpoint, true, stop);
     previous_ = current.network;
     pendingBoard_ = current;
     pending_ = desired;

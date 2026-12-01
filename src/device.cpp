@@ -42,16 +42,29 @@ bool validMac(const Mac& mac) {
 }
 }
 
-bool Info::verifiedHardware() const { return hardware == Id{0x23, 0x45, 0x00, 0x00}; }
 Ip prefixMask(unsigned prefix) { return prefix == 0 ? 0 : 0xffffffffu << (32 - prefix); }
 Ip Subnet::first() const { return prefix >= 31 ? base : base + 1; }
 Ip Subnet::last() const { return (base | ~prefixMask(prefix)) - (prefix < 31 ? 1 : 0); }
 bool Subnet::contains(Ip ip) const { return (ip & prefixMask(prefix)) == base; }
 
 std::optional<Ip> parseIp(const std::wstring& value) {
-    IN_ADDR ip{};
-    if (InetPtonW(AF_INET, value.c_str(), &ip) != 1) return {};
-    return ntohl(ip.s_addr);
+    const auto first = value.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) return {};
+    const auto end = value.find_last_not_of(L" \t\r\n") + 1;
+    auto pos = first;
+    Ip ip = 0;
+    for (int octet = 0; octet < 4; ++octet) {
+        if (octet && (pos >= end || value[pos++] != L'.')) return {};
+        const auto start = pos;
+        unsigned n = 0;
+        while (pos < end && value[pos] >= L'0' && value[pos] <= L'9') {
+            n = 10 * n + value[pos++] - L'0';
+            if (n > 255) return {};
+        }
+        if (pos == start) return {};
+        ip = (ip << 8) | n;
+    }
+    return pos == end ? std::optional<Ip>{ip} : std::nullopt;
 }
 std::optional<Mac> parseMac(const std::wstring& value) {
     if (value.size() != 17 || (value[2] != L':' && value[2] != L'-')) return {};
@@ -69,7 +82,10 @@ std::optional<Mac> parseMac(const std::wstring& value) {
     }
     return validMac(mac) ? std::optional{mac} : std::nullopt;
 }
-std::optional<Subnet> parseSubnet(const std::wstring& value) {
+std::optional<Subnet> parseSubnet(const std::wstring& input) {
+    const auto first = input.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) return {};
+    const auto value = input.substr(first, input.find_last_not_of(L" \t\r\n") - first + 1);
     const auto slash = value.find(L'/');
     if (slash == std::wstring::npos || value.size() != slash + 3) return {};
     auto ip = parseIp(value.substr(0, slash));
@@ -163,7 +179,7 @@ std::vector<Adapter> adapters() {
     do {
         buffer.resize((length + sizeof(ULONG_PTR) - 1) / sizeof(ULONG_PTR));
         code = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                                    GAA_FLAG_SKIP_DNS_SERVER, nullptr,
+                                    GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS, nullptr,
                                     reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()), &length);
     } while (code == ERROR_BUFFER_OVERFLOW);
     std::vector<Adapter> all;
@@ -171,13 +187,21 @@ std::vector<Adapter> adapters() {
     for (auto* a = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()); a; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp ||
             (a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211)) continue;
+        MIB_IF_ROW2 row{};
+        row.InterfaceLuid = a->Luid;
+        const bool physical = GetIfEntry2(&row) == NO_ERROR && row.InterfaceAndOperStatusFlags.HardwareInterface;
+        std::wstring key;
+        for (const char* c = a->AdapterName; *c; ++c) key.push_back(*c);
         for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
             if (u->Address.lpSockaddr->sa_family != AF_INET || u->DadState != IpDadStatePreferred)
                 continue;
             const auto ip = ntohl(reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr)->sin_addr.s_addr);
-            all.push_back({{a->IfIndex, ip}, a->FriendlyName, u->OnLinkPrefixLength});
+            all.push_back({{a->IfIndex, ip}, a->FriendlyName, u->OnLinkPrefixLength, physical, a->FirstGatewayAddress != nullptr, key});
         }
     }
+    std::stable_sort(all.begin(), all.end(), [](const Adapter& a, const Adapter& b) {
+        return std::pair{a.physical, a.hasGateway} > std::pair{b.physical, b.hasGateway};
+    });
     return all;
 }
 bool specificRoute(Ip target, NET_IFINDEX index) {
@@ -185,7 +209,7 @@ bool specificRoute(Ip target, NET_IFINDEX index) {
     destination.Ipv4 = address(target);
     MIB_IPFORWARD_ROW2 route{};
     return GetBestRoute2(nullptr, index, nullptr, &destination, 0, &route, &source) == NO_ERROR &&
-           route.DestinationPrefix.PrefixLength != 0;
+           route.DestinationPrefix.PrefixLength != 0 && route.NextHop.Ipv4.sin_addr.s_addr != 0;
 }
 bool occupiedOnLink(Ip target, Binding binding, const Mac& own) {
     if (!binding.index || !binding.source) return false;

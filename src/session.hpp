@@ -6,9 +6,10 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <set>
 
 namespace e1682 {
-enum class Action { connect, refresh, scan, range, rate, network, restart };
+enum class Action { connect, refresh, range, rate, network, restart };
 enum class Phase { offline, ready, busy, restartPending, restarting };
 struct Target {
     Endpoint endpoint;
@@ -21,13 +22,18 @@ struct Job {
     std::uint16_t value{};
     Network network{};
     bool macUnlocked{};
-    bool allowUnverified{};
 };
 struct Hit {
     Target target;
     Info info;
 };
-enum class EventKind { state, snapshot, hit, networkPending, message };
+std::vector<Subnet> recommendedSubnets(Ip local);
+struct ScanProgress {
+    unsigned checked{}, total{}, found{};
+    bool finished{}, stopped{};
+    std::vector<std::pair<Subnet, std::wstring>> skipped;
+};
+enum class EventKind { state, snapshot, hit, networkPending, progress };
 struct Event {
     EventKind kind{};
     Phase phase{};
@@ -36,6 +42,7 @@ struct Event {
     std::optional<Hit> hit;
     std::optional<Network> pending;
     std::optional<Network> previous;
+    ScanProgress progress;
 };
 
 class Session {
@@ -44,6 +51,8 @@ public:
     ~Session();
     void submit(Job job);
     void cancel();
+    void startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet> ranges);
+    void stopScan();
     std::deque<Event> drain();
 private:
     void run(std::stop_token stop);
@@ -52,7 +61,7 @@ private:
     void state(Phase phase, std::wstring text);
     void snapshot(const Info& info);
     void pendingEvent();
-    void scan(const Target& target, std::stop_token stop);
+    void reserve(Endpoint endpoint, bool additional, std::stop_token stop);
     void finishRestart(std::stop_token stop);
     void open(const Target& target, std::stop_token stop);
     void disconnect();
@@ -71,7 +80,10 @@ private:
     std::optional<Info> last_, pendingBoard_;
     std::optional<Network> previous_, pending_;
     bool online_{};
-    bool canWrite_{};
+    std::mutex endpointMutex_;
+    std::condition_variable_any endpointFree_;
+    std::set<Ip> reserved_, probing_;
+    std::jthread scanner_;
     std::jthread thread_;
 };
 }

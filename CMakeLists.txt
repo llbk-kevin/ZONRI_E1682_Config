@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(E1682Config VERSION 0.1.0 LANGUAGES CXX RC)
+project(E1682Config VERSION 0.2.0 LANGUAGES CXX RC)
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "E1682Config requires a 64-bit Windows target")
 endif()
