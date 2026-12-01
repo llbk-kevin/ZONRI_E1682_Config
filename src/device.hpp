@@ -126,6 +126,7 @@ public:
               std::chrono::milliseconds timeout = 1500ms);
     // True means the nonblocking connect completed immediately.
     bool startOpen(Endpoint endpoint, Binding binding, std::stop_token stop);
+    Ip localIp() const;
     void finishOpen(std::stop_token stop, std::chrono::milliseconds timeout);
     void close() noexcept;
     void send(const Bytes& frame, std::stop_token stop);

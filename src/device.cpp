@@ -400,6 +400,11 @@ bool Connection::startOpen(Endpoint endpoint, Binding binding, std::stop_token s
         throw;
     }
 }
+Ip Connection::localIp() const {
+    sockaddr_in local{};
+    int size = sizeof(local);
+    return getsockname(socket_, reinterpret_cast<sockaddr*>(&local), &size) == 0 ? ntohl(local.sin_addr.s_addr) : 0;
+}
 void Connection::finishOpen(std::stop_token stop, std::chrono::milliseconds timeout) {
     try {
         ready(true, Clock::now() + timeout, stop);

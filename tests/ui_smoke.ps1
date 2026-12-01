@@ -8,6 +8,14 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot "win32.ps1")
+function Check-ConnectedSearch {
+    [E1682Smoke]::Select($window,101,1)
+    Click 104
+    Wait-Until { (Text 104) -eq 'Stop search' -and [E1682Smoke]::ListCount($window) -ge 1 } 'Live board missing during rescan'
+    Wait-Until { (Text 104) -eq 'Search' -and (Text 131) -match '254 / 254' } 'Local subnet scan did not complete' 35
+    if ((Text 131) -notmatch 'Found\s+1$' -or [E1682Smoke]::ListCount($window) -ne 1) { throw 'Live board count differs from list' }
+    Write-Output ("Connected rescan: " + (Text 131))
+}
 function Apply-Address([string]$Address) {
     Write-Output "Staging network destination $Address"
     Field 116 $Address
@@ -74,6 +82,7 @@ try {
     Click 109
     Wait-Until { (Text 112) -eq 'Connected' } 'Padded manual connection failed'
     if ((Text 107) -ne $DeviceIp -or (Text 116) -ne $DeviceIp) { throw 'Canonical endpoint mismatch' }
+    Check-ConnectedSearch
     Click 134
     Wait-Until { [E1682Smoke]::Dialog($app.Id,620) -ne [IntPtr]::Zero } 'Restore dialog did not open'
     $dlg = [E1682Smoke]::Dialog($app.Id,620)
@@ -96,6 +105,7 @@ try {
     if ($AlternateIp) {
         try {
             Apply-Address $AlternateIp
+            Check-ConnectedSearch
             Click 110
             Wait-Until { (Text 112) -match 'Disconnected' } 'Disconnect at new IP failed'
             [E1682Smoke]::DoubleClickFirst($window)

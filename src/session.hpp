@@ -102,6 +102,8 @@ private:
     std::mutex endpointMutex_;
     std::condition_variable_any endpointFree_;
     std::set<Ip> reserved_, probing_;
+    Adapter sessionAdapter_;
+    std::optional<Hit> verifiedHit_; // Protected by endpointMutex_, shared with discovery.
     std::jthread scanner_;
     std::jthread thread_;
 };

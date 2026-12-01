@@ -78,6 +78,7 @@ public:
         closesocket(listener_);
     }
     Endpoint endpoint() const { return endpoint_; }
+    unsigned connections() const { return connections_; }
     unsigned reads() const { return reads_.load(); }
     unsigned saves() const { return saves_.load(); }
     Network network() const { std::scoped_lock lock(settingsMutex_); return active_; }
@@ -105,6 +106,7 @@ private:
             if (select(0, &available, nullptr, nullptr, &delay) <= 0) continue;
             const SOCKET client = accept(listener_, nullptr, nullptr);
             if (client == INVALID_SOCKET) continue;
+            ++connections_;
             DWORD timeout = 100;
             setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
             Bytes buffer;
@@ -192,6 +194,7 @@ private:
     mutable std::mutex settingsMutex_;
     Network active_{}, staged_{};
     std::atomic<unsigned> macRestores_{}, networkWrites_{};
+    std::atomic<unsigned> connections_{};
     MockMode mode_;
     SOCKET listener_{};
     Endpoint endpoint_{};
@@ -289,6 +292,20 @@ void discoveryProgress() {
         throw std::runtime_error("scan progress deadline");
     };
     checkScan({{0x7f000000, 24}, {0x7f000100, 24}}, 508, false);
+    const auto connections = mock.connections();
+    auto rescan = [&](Adapter adapter, std::uint16_t port, std::vector<Subnet> ranges, unsigned total, unsigned found) {
+        session.startScan(adapter, port, std::move(ranges));
+        const auto done = waitEvent(session, [](const Event& e){ return e.kind == EventKind::progress && e.progress.finished; }, 22s);
+        check(done.progress.checked == total && done.progress.found == found, "connected device discovery scope or count");
+    };
+    rescan({}, mock.endpoint().port, {{0x7f000000,24}}, 254, 1);
+    rescan({}, mock.endpoint().port, {{0x7f000000,24},{0x7f000100,24}}, 508, 1);
+    Adapter other{};
+    other.key = L"different-interface";
+    rescan(other, mock.endpoint().port, {{mock.endpoint().ip,32}}, 1, 0);
+    rescan({}, mock.endpoint().port == 6000 ? 6001 : 6000, {{mock.endpoint().ip,32}}, 1, 0);
+    rescan({}, mock.endpoint().port, {{0x7f000002,32}}, 1, 0);
+    check(mock.connections()==connections, "rescan opened a second socket to the configured board");
     checkScan({{0x7f000000, 24}}, 254, true);
     waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 2s);
 }
@@ -322,6 +339,10 @@ void restoreTests() {
     session->submit(Job{Action::restart});
     waitEvent(*session, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::ready; }, 8s);
     check(mock.network() == wanted, "reconnected to changed IP with original MAC");
+    const auto accepts = mock.connections();
+    session->startScan({}, wanted.endpoint.port, {{wanted.endpoint.ip,32}});
+    const auto scan = waitEvent(*session, [](const Event& e){ return e.kind==EventKind::progress && e.progress.finished; }, 3s);
+    check(scan.progress.found==1 && scan.progress.checked==1 && mock.connections()==accepts, "verified moved endpoint rediscovered");
     recover(*session, flag(Field::mac) | flag(Field::port) | flag(Field::range) | flag(Field::rate));
     waitEvent(*session, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 8s);
     wanted.endpoint.port = 6000;

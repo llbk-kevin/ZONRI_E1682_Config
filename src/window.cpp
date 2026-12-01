@@ -589,6 +589,12 @@ private:
         filling_ = false;
     }
     void renderHit(const Hit& result) {
+        for (auto& hit : hits_) {
+            if (hit.target.endpoint == result.target.endpoint && hit.target.adapter.key == result.target.adapter.key) {
+                hit = result;
+                return;
+            }
+        }
         const int index = static_cast<int>(hits_.size());
         hits_.push_back(result);
         PostMessageW(hwnd_, fitColumns, 0, 0);
@@ -668,6 +674,7 @@ private:
                 break;
             case EventKind::progress:
                 progress_ = event.progress;
+                progress_.found = static_cast<unsigned>(hits_.size());
                 scanning_ = !progress_.finished;
                 if (!scanning_) stopping_ = false;
                 renderProgress();
