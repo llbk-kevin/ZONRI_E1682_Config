@@ -572,7 +572,11 @@ private:
         renderDeviceDetails();
         filling_ = true;
         auto fill = [&](int id, const std::wstring& value) {
-            if (!dirty_.contains(id) && read(control(id)) != value) set(id, value);
+            if (dirty_.contains(id) && matchesCurrent(id)) {
+                dirty_.erase(id);
+                InvalidateRect(control(id), nullptr, TRUE);
+            }
+            if (!dirty_.contains(id) && editing_ != id) set(id, value);
         };
         fill(newIp, formatIp(net.endpoint.ip));
         fill(newPort, std::to_wstring(net.endpoint.port));
@@ -680,6 +684,7 @@ private:
         }
     }
     void clearDirty() {
+        editing_ = 0;
         for (int id : dirty_)
             if (id != range) InvalidateRect(control(id), nullptr, TRUE);
         dirty_.clear();
@@ -689,12 +694,12 @@ private:
         const auto& net = pending_ ? *pending_ : current_->network;
         const auto text = read(control(id));
         switch (id) {
-        case newIp: return text == formatIp(net.endpoint.ip);
-        case newPort: return text == std::to_wstring(net.endpoint.port);
-        case gateway: return text == formatIp(net.gateway);
-        case mask: return text == formatIp(net.mask);
-        case mac: return text == formatHex(net.mac);
-        case rate: return text == (current_->divider ? formatRate(current_->divider) : L"");
+        case newIp: return parseIp(text) == net.endpoint.ip;
+        case newPort: return portNumber(text) == net.endpoint.port;
+        case gateway: return parseIp(text) == net.gateway;
+        case mask: return parseIp(text) == net.mask;
+        case mac: return parseMac(text) == net.mac;
+        case rate: return parseRate(text) == current_->divider;
         case range: return selection(range) == ((current_->range == 1 || current_->range == 2) ? current_->range - 1 : -1);
         default: return false;
         }
@@ -869,9 +874,14 @@ private:
             savePreference(L"AdapterSource", formatIp(selected.binding.source));
         }
         if (id == scope && notification == CBN_SELCHANGE) { arrange(); return; }
+        if (notification == EN_KILLFOCUS && editing_ == id) {
+            editing_ = 0;
+            if (current_) renderInfo(*current_);
+        }
         const bool edited = ((id >= newIp && id <= mac) || id == rate) && notification == EN_CHANGE;
         if (edited || (id == range && notification == CBN_SELCHANGE)) {
             if (!filling_ && current_ && phase_ == Phase::ready) {
+                if (edited && GetFocus() == control(id)) editing_ = id;
                 const bool wasDirty = dirty_.contains(id);
                 if (matchesCurrent(id)) dirty_.erase(id);
                 else dirty_.insert(id);
@@ -1055,7 +1065,7 @@ private:
     HFONT font_{}, headingFont_{};
     HBRUSH dirtyBrush_{}, infoBrush_{};
     RECT frames_[2]{}, infoCard_{};
-    int middleX_{}, dividerY_{};
+    int middleX_{}, dividerY_{}, editing_{};
     UINT dpi_{96};
     bool elevated_{}, english_{}, scanning_{}, stopping_{}, filling_{}, statusError_{};
     AddressService* service_{};

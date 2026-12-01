@@ -40,6 +40,14 @@ try {
     [E1682Smoke]::DoubleClickFirst($window)
     Wait-Until { (Text 112) -eq 'Connected' } 'Double-click during search failed'
     if ((Text 107) -ne $DeviceIp -or (Text 108) -ne [string]$DevicePort) { throw 'Unexpected hardware target' }
+    $originalMac = Text 120
+    Field 120 ($originalMac.ToLowerInvariant().Replace(':','-'))
+    $octets = (Text 116).Split('.')
+    $octets[3] = $octets[3].PadLeft(3,'0')
+    Field 116 ($octets -join '.')
+    if ([E1682Smoke]::IsWindowEnabled([E1682Smoke]::GetDlgItem($window,122))) {throw 'Equivalent IP or MAC marked dirty'}
+    $rateValue = Text 127
+    if ($rateValue -notmatch '\.') { Field 127 ($rateValue + '.0') }
     $reading = Text 114
     Field 127 '62.5'
     Click 500
