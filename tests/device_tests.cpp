@@ -1,4 +1,6 @@
 #include "session.hpp"
+#include "update.hpp"
+#include "version.h"
 
 #include <algorithm>
 #include <atomic>
@@ -45,7 +47,7 @@ void codec() {
     expectFailure([&] { decodeInfo(std::span{frame}.first(11)); });
 }
 
-enum class MockMode { normal, badHeader, timeout, drops };
+enum class MockMode { normal, badHeader, timeout, drops, configuration, failRate, networkRefresh };
 class Mock {
 public:
     explicit Mock(MockMode mode = MockMode::normal) : mode_(mode) {
@@ -59,6 +61,10 @@ public:
         int length = sizeof(local);
         check(getsockname(listener_, reinterpret_cast<sockaddr*>(&local), &length) == 0, "get mock port");
         endpoint_ = {0x7f000001, ntohs(local.sin_port)};
+        active_ = decodeInfo(sample()).network;
+        active_.endpoint.port = 6011;
+        staged_ = active_;
+        if (configured()) { range_ = savedRange_ = 1; divider_ = savedDivider_ = 13000; }
         thread_ = std::jthread([this](std::stop_token stop) { serve(stop); });
     }
     ~Mock() {
@@ -69,7 +75,13 @@ public:
     Endpoint endpoint() const { return endpoint_; }
     unsigned reads() const { return reads_.load(); }
     unsigned saves() const { return saves_.load(); }
+    Network network() const { std::scoped_lock lock(settingsMutex_); return active_; }
+    Network staged() const { std::scoped_lock lock(settingsMutex_); return staged_; }
+    unsigned macRestores() const { return macRestores_; }
+    unsigned networkWrites() const { return networkWrites_; }
+    static constexpr Mac storedMac{0x02,0x10,0x20,0x30,0x40,0x52};
 private:
+    bool configured() const { return mode_ == MockMode::configuration || mode_ == MockMode::failRate || mode_ == MockMode::networkRefresh; }
     void reply(SOCKET socket, const Bytes& frame, bool split = false) {
         const auto head = split ? 9u : static_cast<unsigned>(frame.size());
         send(socket, reinterpret_cast<const char*>(frame.data()), head, 0);
@@ -114,6 +126,10 @@ private:
                         response[20] = 1;
                         response[21] = static_cast<std::uint8_t>(endpoint_.port);
                         response[22] = static_cast<std::uint8_t>(endpoint_.port >> 8);
+                        if (configured()) {
+                            const auto wire = networkCommand(network());
+                            std::copy_n(wire.begin()+5, 20, response.begin()+17);
+                        }
                         response[37] = range_;
                         response[38] = boot_;
                         response[40] = static_cast<std::uint8_t>(divider_);
@@ -124,14 +140,38 @@ private:
                     }
                     case 0xa3d1: reply(client, {0xaa,0x55,8,0xf5,0xfa,0x80,0x55,0xaa}); break;
                     case 0xa3e2:
+                        if (mode_ == MockMode::networkRefresh) {
+                            std::scoped_lock lock(settingsMutex_);
+                            active_.gateway = staged_.gateway = 0xc0a80002;
+                        }
                         range_ = buffer[5];
                         if (buffer[6] == 2) { savedRange_ = range_; ++saves_; }
                         break;
                     case 0xa3d0:
+                        if (mode_ == MockMode::failRate) break;
                         divider_ = static_cast<std::uint16_t>(buffer[5] | (buffer[6] << 8));
                         if (buffer[7] == 2) { savedDivider_ = divider_; ++saves_; }
                         break;
+                    case 0xa3a1: {
+                        std::scoped_lock lock(settingsMutex_);
+                        if (size == 11 && buffer[5] == 0x12 && buffer[6] == 0x34 && buffer[7] == 1 && buffer[8] == 0x1f) {
+                            active_.mac = staged_.mac = storedMac;
+                            ++macRestores_;
+                        }
+                        break;
+                    }
+                    case 0xa3a0: {
+                        auto frame = sample();
+                        if (size == 27) {
+                            std::copy_n(buffer.begin()+5, 20, frame.begin()+17);
+                            std::scoped_lock lock(settingsMutex_);
+                            staged_ = decodeInfo(frame).network;
+                            ++networkWrites_;
+                        }
+                        break;
+                    }
                     case 0xa4c0:
+                        { std::scoped_lock lock(settingsMutex_); active_ = staged_; }
                         ++boot_;
                         range_ = savedRange_;
                         divider_ = savedDivider_;
@@ -144,6 +184,9 @@ private:
             closesocket(client);
         }
     }
+    mutable std::mutex settingsMutex_;
+    Network active_{}, staged_{};
+    std::atomic<unsigned> macRestores_{}, networkWrites_{};
     MockMode mode_;
     SOCKET listener_{};
     Endpoint endpoint_{};
@@ -227,7 +270,7 @@ void discoveryProgress() {
                           "final or cancelled count");
                     if (!cancelEarly) {
                         check(pollDuringScan && p.found == 1, "session polled during ongoing scan");
-                        check(Clock::now() - start >= 20s, "new connections must be rate-limited");
+                        check(Clock::now() - start >= 14ms * (total - 2), "new connections must be rate-limited");
                     }
                     return;
                 }
@@ -245,6 +288,73 @@ void discoveryProgress() {
     waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 2s);
 }
 
+void restoreTests() {
+    auto attach = [](Mock& mock) {
+        return std::make_unique<Session>(false, [] {}, nullptr,
+            [&mock](Connection& c, Endpoint endpoint, Binding, std::stop_token stop) {
+                if (endpoint != mock.network().endpoint) throw Failure{L"Wrong mock endpoint"};
+                c.open(mock.endpoint(), {}, stop);
+            });
+    };
+    auto connect = [](Session& s, Endpoint ep) {
+        s.submit(Job{Action::connect, {ep}});
+        waitEvent(s, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::ready; }, 3s);
+    };
+    auto recover = [](Session& s, Fields fields) {
+        Job j{Action::restore};
+        j.fields = fields;
+        s.submit(j);
+    };
+    Mock mock(MockMode::configuration);
+    auto session = attach(mock);
+    const auto old = mock.network();
+    connect(*session, old.endpoint);
+    recover(*session, flag(Field::ip));
+    auto pending = waitEvent(*session, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 4s);
+    auto wanted = old;
+    wanted.endpoint.ip = 0xc0a801fa;
+    check(mock.staged() == wanted && pending.text.find(L"outside") != pending.text.npos, "only selected IP restored, gateway retained");
+    session->submit(Job{Action::restart});
+    waitEvent(*session, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::ready; }, 8s);
+    check(mock.network() == wanted, "reconnected to changed IP with original MAC");
+    recover(*session, flag(Field::mac) | flag(Field::port) | flag(Field::range) | flag(Field::rate));
+    waitEvent(*session, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 8s);
+    wanted.endpoint.port = 6000;
+    wanted.mac = Mock::storedMac;
+    check(mock.staged() == wanted && mock.macRestores() == 1 && mock.networkWrites() == 2,
+        "stored MAC read before combined network write");
+    session->submit(Job{Action::restart});
+    auto after = waitEvent(*session, [](const Event& e){ return e.info && e.info->boot == 15; }, 9s);
+    check(after.info->network == wanted && after.info->range == 2 && after.info->divider == 650, "combined restore verified after reboot");
+    recover(*session, flag(Field::mac));
+    waitEvent(*session, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 4s);
+    check(mock.macRestores() == 2 && mock.networkWrites() == 2, "MAC-only restore uses dedicated command");
+    Mock refreshed(MockMode::networkRefresh);
+    auto another = attach(refreshed);
+    connect(*another, refreshed.network().endpoint);
+    recover(*another, flag(Field::range));
+    waitEvent(*another, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::ready; }, 4s);
+    check(refreshed.networkWrites() == 0 && refreshed.network().gateway == 0xc0a80002,
+          "ADC-only restore preserves independent network changes reported in the readback");
+    Mock broken(MockMode::failRate);
+    auto failing = attach(broken);
+    connect(*failing, broken.network().endpoint);
+    recover(*failing, flag(Field::range) | flag(Field::rate) | flag(Field::mac));
+    auto failed = waitEvent(*failing, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::offline; }, 5s);
+    check(failed.text.find(L"Completed range; Restore sample rate failed") != failed.text.npos &&
+          broken.macRestores() == 0 && broken.networkWrites() == 0, "completed and failed steps reported, later steps skipped");
+}
+void updateTests() {
+    auto compare = [](std::string_view tag) {
+        return compareRelease("0.3.0", std::string(R"({"assets":[{"tag_name":"v9.0.0"}],"tag_name":")") +
+            std::string(tag) + R"("})").state;
+    };
+    check(compare("v0.3.0") == UpdateState::current && compare("v0.10.0") == UpdateState::newer &&
+          compare("v0.2.1") == UpdateState::ahead && compare("v0.3.1-rc") == UpdateState::failed &&
+          compareRelease("0.3.0","{}").state == UpdateState::failed, "release version comparison");
+    check(ScanSettings{}.valid() && !ScanSettings{65,14}.valid() && !ScanSettings{48,13}.valid() &&
+          ScanSettings{64,1000}.valid() && !ScanSettings{0,42}.valid(), "search parameter boundaries");
+}
 void worker() {
     {
         Mock mock;
@@ -477,10 +587,17 @@ int main(int argc, char** argv) {
         Winsock winsock;
         const auto mode = argc > 1 ? std::string_view(argv[1]) : "";
         if (mode == "--hardware") hardware();
+        else if (mode == "--check-update") {
+            const auto result = checkUpdate();
+            std::wcout << L"state=" << static_cast<int>(result.state) << L" tag=" << result.tag << L'\n';
+            return result.state == UpdateState::failed ? 1 : 0;
+        }
         else if (mode == "--alias") alias();
         else if (mode == "--cross-hardware") crossHardware();
         else {
             codec();
+            updateTests();
+            restoreTests();
             transport();
             worker();
             discoveryProgress();

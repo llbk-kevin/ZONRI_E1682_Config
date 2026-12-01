@@ -1,11 +1,11 @@
 # 中瑞 E1682 配置工具
 
-用于 Windows 10/11 x64 的便携式 TCP 采集卡配置工具。支持设备搜索、网络设置、输入量程和采样率，每秒读回设备状态。
+Windows 10/11 x64 单文件便携工具，用于搜索 E1682 板卡并配置网络、输入量程和采样率。
 
-[下载最新便携版](https://github.com/llbk-kevin/ZONRI_E1682_Config/releases/latest/download/E1682Config.exe)
+[下载最新便携版 E1682Config.exe](https://github.com/llbk-kevin/ZONRI_E1682_Config/releases/latest/download/E1682Config.exe)
 
-打开 EXE，选择网卡并搜索，双击结果即可连接。网络改动先点 **应用**，再点同一位置的 **重启生效**。可在 **语言 / Language** 菜单切换界面语言。
+打开 EXE，选择连接板卡的网卡，点 **搜索**，双击结果即可连接。跨网段需要辅助地址时用到启动时申请的管理员权限。修改网络后，依次点 **应用网络** 和 **重启生效**。
 
 - [使用说明](docs/usage.md)
 - [构建与测试](docs/development.md)
-- [E1682 TCP/IP 通信协议](docs/中瑞E1682-TCP-IP通信协议.md)
+- [TCP/IP 通信协议](docs/中瑞E1682-TCP-IP通信协议.md)
