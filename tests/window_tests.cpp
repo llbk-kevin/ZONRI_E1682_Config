@@ -175,15 +175,19 @@ void checkLayout(HWND w, HWND list, int dpi) {
           r(103).top - r(205).bottom >= gap, "label covers top of input");
     check(r(103).right == r(106).right && !(GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE), "search port placement");
     check(r(103).left-r(101).right <= MulDiv(13,dpi,96), "phantom custom subnet gap");
+    check(r(107).right < r(108).left && r(108).right < r(109).left && r(109).top==r(108).top,
+          "connection actions must share the endpoint row");
+    for (int id : {133,134}) check(std::abs((r(id).right-r(id).left)-(r(109).right-r(109).left))<=1 &&
+          std::abs((r(id).bottom-r(id).top)-(r(109).bottom-r(109).top))<=1,"equal maintenance buttons");
     auto first = r(116);
     for (int field=117;field<=120;++field) {
         auto row = r(field);
         check(row.left==first.left && row.right==first.right && row.top>r(field-1).top, "network field grid");
     }
     check(r(122).left==first.left && r(122).right==first.right, "network apply alignment");
-    check(r(107).top==r(108).top && std::abs((r(108).right-r(107).left) -
+    check(r(107).top==r(108).top && std::abs((r(109).right-r(107).left) -
           (first.right-r(208).left))<=2, "unequal connection and settings columns");
-    check(r(125).right < r(126).left && r(126).right==r(108).right && r(128).right==first.right &&
+    check(r(125).right < r(126).left && r(126).right==r(109).right && r(128).right==first.right &&
           r(126).top==r(128).top && r(127).right<r(128).left, "sampling grid");
     auto box = GetDlgItem(w,101);
     SendMessageW(box, CB_SETCURSEL, 2, 0);
@@ -200,7 +204,7 @@ void checkLayout(HWND w, HWND list, int dpi) {
         return total<=c.right && total>=c.right-2 && !(GetWindowLongW(list,GWL_STYLE)&WS_HSCROLL);
     }, "horizontal list scrollbar or unfilled columns");
     std::cout << "DPI " << dpi << " filter gaps " << r(100).top-r(202).bottom << "/"
-              << r(101).top-r(203).bottom << " px, column widths " << r(108).right-r(107).left
+              << r(101).top-r(203).bottom << " px, column widths " << r(109).right-r(107).left
               << "/" << first.right-r(208).left << " px\n";
 }
 void exercise(HWND w) {

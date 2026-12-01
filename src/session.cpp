@@ -370,7 +370,7 @@ void Session::finishRestart(std::stop_token stop) {
 void Session::execute(const Job& job, std::stop_token stop) {
     if (job.action == Action::connect) {
         disconnect();
-        state(Phase::busy, L"正在连接 / Connecting");
+        state(Phase::connecting, L"正在连接 / Connecting");
         // The board accepts one effective client. Give its previous probe or
         // user session time to close before starting another handshake.
         Info info;

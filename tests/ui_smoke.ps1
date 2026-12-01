@@ -47,6 +47,7 @@ try {
     Write-Output "Opening discovered endpoint"
     [E1682Smoke]::DoubleClickFirst($window)
     Wait-Until { (Text 112) -eq 'Connected' } 'Double-click during search failed'
+    if ((Text 109) -ne 'Disconnect') { throw 'Connection toggle did not switch to Disconnect' }
     if ((Text 107) -ne $DeviceIp -or (Text 108) -ne [string]$DevicePort) { throw 'Unexpected hardware target' }
     $originalMac = Text 120
     Field 120 ($originalMac.ToLowerInvariant().Replace(':','-'))
@@ -75,7 +76,7 @@ try {
     Wait-Until { (Text 131) -match 'Stopped' } 'Scan cancellation did not preserve progress'
     if ((Text 112) -ne 'Connected') { throw 'Scan cancellation disconnected the board' }
     Write-Output ("Scan stopped with device still connected: " + (Text 131))
-    Click 110
+    Click 109
     Wait-Until { (Text 112) -match 'Disconnected' } 'Disconnect failed'
     $padded = ($DeviceIp.Split('.')[0..2] -join '.') + '.' + $DeviceIp.Split('.')[3].PadLeft(3,'0')
     Field 107 $padded
@@ -106,15 +107,15 @@ try {
         try {
             Apply-Address $AlternateIp
             Check-ConnectedSearch
-            Click 110
+            Click 109
             Wait-Until { (Text 112) -match 'Disconnected' } 'Disconnect at new IP failed'
             [E1682Smoke]::DoubleClickFirst($window)
             Wait-Until { (Text 112) -eq 'Connected' -and (Text 107) -eq $AlternateIp } 'Result retained stale IP'
         } finally {
             if ((Text 107) -eq $AlternateIp) {
                 if ((Text 112) -notmatch 'Connected|verified after restart') {
-                    Click 110
-                    Start-Sleep -Milliseconds 900
+                    if ((Text 109) -ne 'Connect') { Click 109 }
+                    Wait-Until { (Text 109) -eq 'Connect' } 'Recovery button did not return to Connect' 25
                     Field 107 $AlternateIp
                     Click 109
                     Wait-Until { (Text 112) -eq 'Connected' } 'Recovery connection to temporary address failed' 15

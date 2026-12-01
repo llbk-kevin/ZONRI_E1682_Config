@@ -20,7 +20,7 @@ struct ScanSettings {
     bool valid() const { return concurrency >= 1 && concurrency <= 64 && intervalMs >= 14 && intervalMs <= 1000; }
 };
 Network restoredNetwork(Network current, Fields fields);
-enum class Phase { offline, ready, busy, restartPending, restarting };
+enum class Phase { offline, connecting, ready, busy, restartPending, restarting };
 struct Target {
     Endpoint endpoint;
     Adapter adapter;

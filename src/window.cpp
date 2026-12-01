@@ -14,7 +14,7 @@ constexpr UINT changed = WM_APP + 1;
 constexpr wchar_t windowClass[] = L"E1682ConfigWindow";
 enum Control {
     adapter = 100, scope, subnet, searchPort, search, results = 106,
-    host, port, connect, cancel, status = 112, lastRead = 114, identity,
+    host, port, connect, status = 112, lastRead = 114, identity,
     newIp, newPort, gateway, mask, mac, networkApply = 122, range = 125, rangeApply, rate, rateApply,
     progressBar = 130, progressText, scanNote, restart, restore, progressStill = 136,
     searchTitle = 200, configTitle, adapterLabel, scopeLabel, cidrLabel, searchPortLabel,
@@ -78,6 +78,7 @@ private:
         switch (phase_) {
         case Phase::ready: return RGB(16, 124, 65);
         case Phase::restartPending: return RGB(161, 88, 0);
+        case Phase::connecting:
         case Phase::busy:
         case Phase::restarting: return RGB(0, 95, 184);
         default: return RGB(95, 102, 112);
@@ -296,7 +297,6 @@ private:
         label(portLabel, L"端口 / Port");
         edit(port, L"6000", true);
         button(connect, L"连接 / Connect");
-        button(cancel, L"断开 / Disconnect");
         label(status);
         label(lastRead);
         button(restart, L"软重启 / Soft restart");
@@ -373,6 +373,14 @@ private:
         };
         const int statusHeight = wrappedHeight(status, col, headingFont_);
         const int noteHeight = read(control(scanNote)).empty() ? 0 : wrappedHeight(scanNote, right - x, font_) + 4;
+        SelectObject(dc, font_);
+        int actionWidth = 0;
+        for (const auto* name : {L"连接", L"断开", L"正在连接…", L"软重启", L"恢复默认设置…",
+                                 L"Connect", L"Disconnect", L"Connecting…", L"Soft restart", L"Restore defaults…"}) {
+            SIZE extent{};
+            GetTextExtentPoint32W(dc, name, lstrlenW(name), &extent);
+            actionWidth = std::max(actionWidth, logical(extent.cx) + 28);
+        }
         SelectObject(dc, headingFont_);
         HDWP batch = BeginDeferWindowPos(static_cast<int>(items_.size()));
         auto place = [&](int id, int left, int top, int w, int h) {
@@ -416,7 +424,7 @@ private:
 
         // Anchor the settings grid to the bottom; the list receives any extra window height.
         const int adcY = height - edge - inset - btn, dividerY = adcY - 10;
-        const int connectOffset = line + 5 + field + 7, stateOffset = connectOffset + btn + 7;
+        const int stateOffset = line + 5 + btn + 7;
         const int lastReadOffset = stateOffset + statusHeight + 2;
         const int maintenanceOffset = lastReadOffset + line + 8, infoOffset = maintenanceOffset + btn + 8;
         const int rowPitch = field + 7;
@@ -428,17 +436,17 @@ private:
         place(scanNote, x, searchBottom - noteHeight - 5, right - x, noteHeight);
         heading(configTitle, titleY);
 
-        const int hostWidth = col - gap - portWidth, leftPort = x + hostWidth + gap;
+        constexpr int devicePortWidth = 68;
+        const int hostWidth = col - 2 * gap - devicePortWidth - actionWidth, leftPort = x + hostWidth + gap;
         place(hostLabel, x, bodyY, hostWidth, line);
-        place(portLabel, leftPort, bodyY, portWidth, line);
+        place(portLabel, leftPort, bodyY, devicePortWidth, line);
         place(host, x, bodyY + line + 5, hostWidth, field);
-        place(port, leftPort, bodyY + line + 5, portWidth, field);
-        place(connect, x, bodyY + connectOffset, 102, btn);
-        place(cancel, x + 102 + gap, bodyY + connectOffset, 102, btn);
+        place(port, leftPort, bodyY + line + 5, devicePortWidth, field);
+        place(connect, leftPort + devicePortWidth + gap, bodyY + line + 5, actionWidth, btn);
         place(status, x, bodyY + stateOffset, col, statusHeight);
         place(lastRead, x, bodyY + lastReadOffset, col, line);
-        place(restart, x, bodyY + maintenanceOffset, 114, btn);
-        place(restore, x + 114 + gap, bodyY + maintenanceOffset, 152, btn);
+        place(restart, x, bodyY + maintenanceOffset, actionWidth, btn);
+        place(restore, x + actionWidth + gap, bodyY + maintenanceOffset, actionWidth, btn);
         infoCard_ = {scale(x), scale(bodyY + infoOffset), scale(x + col), scale(bodyY + infoOffset + cardHeight)};
         place(identity, x + 8, bodyY + infoOffset + 6, col - 16, 3 * line + 3);
 
@@ -547,8 +555,10 @@ private:
         EnableMenuItem(settingsMenu_, refreshAdapters, MF_BYCOMMAND | (scanning_ ? MF_GRAYED : MF_ENABLED));
         EnableWindow(control(search), !options_.empty() && !stopping_);
         set(search, tr(scanning_ ? L"停止搜索 / Stop search" : L"搜索 / Search"));
-        for (int id : {host, port, connect}) EnableWindow(control(id), offline);
-        EnableWindow(control(cancel), !offline);
+        for (int id : {host, port}) EnableWindow(control(id), offline);
+        EnableWindow(control(connect), offline || ready || phase_ == Phase::restartPending);
+        set(connect, tr(offline ? L"连接 / Connect" : phase_ == Phase::connecting
+            ? L"正在连接… / Connecting…" : L"断开 / Disconnect"));
         for (int id : {newIp, newPort, gateway, mask, mac, restart, restore, range, rate, rangeApply, rateApply})
             EnableWindow(control(id), ready);
         const bool staged = phase_ == Phase::restartPending;
@@ -784,7 +794,7 @@ private:
         set(host, formatIp(*ip));
         set(port, std::to_wstring(*p));
         Job job{Action::connect, target};
-        submit(job);
+        submit(job, Phase::connecting);
     }
     void applyNetwork() {
         const auto ip = parseIp(read(control(newIp)));
@@ -901,8 +911,10 @@ private:
         if (notification != BN_CLICKED) return;
         switch (id) {
         case search: findDevices(); break;
-        case connect: connectDevice(); break;
-        case cancel: session_->cancel(); break;
+        case connect:
+            if (phase_ == Phase::offline) connectDevice();
+            else if (phase_ == Phase::ready || phase_ == Phase::restartPending) session_->cancel();
+            break;
         case restart: if (phase_ == Phase::ready) restartDevice(); break;
         case restore: {
             if (phase_ != Phase::ready || !current_) break;
