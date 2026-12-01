@@ -15,6 +15,13 @@ cmake --install build --prefix dist
 
 CTest 的回环模拟板卡覆盖短读、超时、掉线、并发搜索期间连接、跨段计数和按项恢复。模拟传输将不同设备端点映射到回环监听器，用于核验改址后连接的是新端点。窗口测试使用原生消息检查 96、120、144 DPI 布局、列表横纵滚动条、默认语言和进度状态。更新测试记录查询与浏览器调用，覆盖同版、新版、本地领先和网络失败。
 
+运行以下命令可以在构建目录生成简体中文和 English 的 96、120、144 DPI 窗口图。测试通过 Win32 缩放消息检查主窗口、关于和恢复窗口，在本机各显示器工作区边缘检查弹窗位置。默认的 CTest 运行不保存图片。
+
+```powershell
+$env:E1682_SCREENSHOTS = Join-Path $PWD 'build\screenshots\dpi'
+try { .\build\window_tests.exe } finally { Remove-Item Env:E1682_SCREENSHOTS }
+```
+
 ## 实机测试
 
 以下脚本使用 Windows PowerShell 5.1 和 Win32 消息。开始前将连接板卡的 WLAN 或以太网设为应用内的首选网卡。默认实机地址为 `192.168.0.22:6000`。
@@ -26,6 +33,14 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/startup_acce
 ```
 
 `ui_smoke.ps1 -AlternateIp 192.168.0.23` 会实际改变设备地址、重启、核验搜索结果并恢复。选用同一网段的空闲地址。`device_tests.exe --hardware` 会短暂改变板卡量程、采样率和服务端口，结束后恢复并核对上电值与运行值。`device_tests.exe --check-update` 会实际匿名查询 GitHub。
+
+在板卡当前量程为 ±10 V 时，可为 `ui_smoke.ps1` 加上 `-VerifyRangeRestore` 验证单项恢复。若板卡当前使用其他地址，通过 `-DeviceIp` 指定原地址，`-AlternateIp` 指定测试期间暂用的空闲地址。
+
+以下命令截取维护机当前 DPI 下的实际 EXE。截图来自程序自己的窗口，包括鼠标移入前及遮挡恢复后的两个下拉框。省略 `-DeviceIp` 时只检查未连接的界面及关于窗口。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/ui_capture.ps1 -OutputDirectory build\screenshots\device -DeviceIp 192.168.0.23
+```
 
 将启动权限脚本的参数改为 `-Expected Granted` 或 `-Expected Declined`，按对应选择处理 Windows UAC 提示。脚本分别核对完整扫描、部分扫描、跳过原因和原网卡地址。自动化基准使用 `--standard-user` 启动应用，只测试板卡所在的单个网段。
 

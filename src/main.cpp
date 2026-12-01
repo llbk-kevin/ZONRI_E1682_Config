@@ -1,4 +1,5 @@
 #include "window.hpp"
+#include "appearance.hpp"
 #include "elevation.hpp"
 #include <shellapi.h>
 
@@ -23,7 +24,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         AboutActions update;
         return runWindow(instance, show, direct || broker, broker ? &addressService : nullptr, update);
     } catch (const Failure& error) {
-        MessageBoxW(nullptr, error.message.c_str(), L"E1682 配置 / Configuration", MB_ICONERROR);
+        appMessage(nullptr, error.message.c_str(), L"E1682 配置工具", false);
         return 1;
     }
 }
