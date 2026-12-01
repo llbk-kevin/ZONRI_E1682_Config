@@ -472,6 +472,16 @@ private:
         middleX_ = scale(mid);
         dividerY_ = scale(dividerY);
         if (batch) EndDeferWindowPos(batch);
+        // A drop-down list chooses its closed height after it receives its font and bounds.
+        RECT closed{};
+        GetWindowRect(control(scope), &closed);
+        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&closed), 2);
+        auto alignFilter = [&](int id, int left, int w) {
+            SetWindowPos(control(id), nullptr, scale(left), closed.top, scale(left + w) - scale(left),
+                         closed.bottom - closed.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        };
+        alignFilter(searchPort, portX, portWidth);
+        if (custom) alignFilter(subnet, cidrX, subnetWidth);
         resizeColumns();
         PostMessageW(hwnd_, fitColumns, 0, 0);
         RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
@@ -496,7 +506,7 @@ private:
             FillRect(dc, &horizontal, brush);
             return;
         }
-        HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(204, 210, 218));
+        HPEN borderPen = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_3DSHADOW));
         HPEN dividerPen = CreatePen(PS_SOLID, 1, RGB(218, 222, 228));
         HGDIOBJ oldPen = SelectObject(dc, borderPen);
         HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));

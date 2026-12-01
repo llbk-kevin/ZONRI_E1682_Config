@@ -173,6 +173,8 @@ void checkLayout(HWND w, HWND list, int dpi) {
     const int gap = MulDiv(4, dpi, 96);
     check(r(100).top - r(202).bottom >= gap && r(101).top - r(203).bottom >= gap &&
           r(103).top - r(205).bottom >= gap, "label covers top of input");
+    check(r(103).top == r(100).top && r(103).bottom == r(100).bottom &&
+          r(103).top == r(101).top && r(103).bottom == r(101).bottom, "search port differs from closed combo");
     check(r(103).right == r(106).right && !(GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE), "search port placement");
     check(r(103).left-r(101).right <= MulDiv(13,dpi,96), "phantom custom subnet gap");
     check(r(107).right < r(108).left && r(108).right < r(109).left && r(109).top==r(108).top,
@@ -193,7 +195,7 @@ void checkLayout(HWND w, HWND list, int dpi) {
     SendMessageW(box, CB_SETCURSEL, 2, 0);
     SendMessageW(w, WM_COMMAND, MAKEWPARAM(101,CBN_SELCHANGE), reinterpret_cast<LPARAM>(box));
     check((GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE) && r(101).right<r(102).left &&
-          r(102).right<r(103).left && r(204).bottom+gap<=r(102).top, "custom subnet row");
+          r(102).right<r(103).left && r(102).top==r(101).top && r(102).bottom==r(101).bottom && r(204).bottom+gap<=r(102).top, "custom subnet row");
     SendMessageW(box, CB_SETCURSEL, 0, 0);
     SendMessageW(w, WM_COMMAND, MAKEWPARAM(101,CBN_SELCHANGE), reinterpret_cast<LPARAM>(box));
     check(!(GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE), "custom field not hidden");
