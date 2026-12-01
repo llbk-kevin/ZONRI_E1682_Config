@@ -1,6 +1,6 @@
-# 构建与测试
+# 构建与验收
 
-使用 Windows x64、CMake、LLVM-MinGW、mingw32-make 和 llvm-windres。在仓库根目录运行以下命令。
+使用 Windows x64、CMake、LLVM-MinGW、mingw32-make 和 llvm-windres。在项目根目录运行以下命令。
 
 ```powershell
 cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_CXX_COMPILER=clang++.exe -DCMAKE_RC_COMPILER=llvm-windres.exe -DCMAKE_BUILD_TYPE=MinSizeRel
@@ -9,18 +9,51 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix dist
 ```
 
-发布文件为 `dist/E1682Config.exe`。源码位于 `src/`，厂家原始代码及截图位于 `reference/`。
+发布文件为 `dist/E1682Config.exe`。版本号由 CMake 工程版本统一生成。主程序使用 Win32、Winsock、IP Helper 和 WinHTTP。主窗口在启动用户的进程中运行，授权后由同一 EXE 的后台进程管理临时 IPv4 地址。
 
-## 验证流程
+## 自动测试
 
-CTest 使用回环模拟板卡覆盖短读、超时、取消、掉线、轮询、重启、IPv4 十进制解析和双网段搜索。508 个地址的扫描按生产限速运行。
+CTest 的回环模拟板卡覆盖短读、超时、掉线、并发搜索期间连接、跨段计数和按项恢复。模拟传输将不同设备端点映射到回环监听器，用于核验改址后连接的是新端点。窗口测试使用原生消息检查 96、120、144 DPI 布局、列表横纵滚动条、默认语言和进度状态。更新测试记录查询与浏览器调用，覆盖同版、新版、本地领先和网络失败。
 
-在测试网卡上连接板卡后，可以使用随仓库提供的 Win32 消息脚本验证双击搜索结果、语言切换、编辑值保留和连接状态。
+## 实机测试
+
+以下脚本使用 Windows PowerShell 5.1 和 Win32 消息。开始前将连接板卡的 WLAN 或以太网设为应用内的首选网卡。默认实机地址为 `192.168.0.22:6000`。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/ui_smoke.ps1
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/scan_benchmark.ps1 -Rounds 5
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/startup_access.ps1 -Expected Standard
 ```
 
-默认实机为 `192.168.0.22:6000`。只有显式传入 `-AlternateIp` 才会执行两步改址、重启、从结果列表重连和恢复。应选用可中断的板卡和空闲临时地址。
+`ui_smoke.ps1 -AlternateIp 192.168.0.23` 会实际改变设备地址、重启、核验搜索结果并恢复。选用同一网段的空闲地址。`device_tests.exe --hardware` 会短暂改变板卡量程、采样率和服务端口，结束后恢复并核对上电值与运行值。`device_tests.exe --check-update` 会实际匿名查询 GitHub。
 
-测试程序的 `--hardware` 会更改板卡 ADC 设置和端口并恢复。`--cross-hardware` 需要管理员窗口，会验证临时网卡地址的申请、跨网段发现和配置恢复。两项实机测试都针对仓库中记录的测试板卡；设备启动计数会因重启增加。
+将启动权限脚本的参数改为 `-Expected Granted` 或 `-Expected Declined`，按对应选择处理 Windows UAC 提示。脚本分别核对完整扫描、部分扫描、跳过原因和原网卡地址。自动化基准使用 `--standard-user` 启动应用，只测试板卡所在的单个网段。
+
+## v0.3.0 WLAN 基准
+
+下表为同一 WLAN 上交替运行的两组参数，每组五轮，每轮在搜索尚未结束时双击实机并持续读回。扫描用时和首次发现取五轮中位数，窗口响应取各轮同步窗口消息 p95 的最大值。
+
+| 并发与间隔 | 254 个地址 | 首次发现 | 窗口响应 | 最长回读间隔 |
+| --- | ---: | ---: | ---: | ---: |
+| 16 路，42 ms | 12.37 s | 1.14 s | 3.44 ms | 1.06 s |
+| 48 路，14 ms | 5.16 s | 0.51 s | 1.96 ms | 1.06 s |
+
+<details>
+<summary>五轮明细（时间单位为 ms）</summary>
+
+| 轮次 | 并发 / 间隔 | 254 个地址 | 首次发现 | 窗口 p95 | 最长回读间隔 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | 16 / 42 | 12367.9 | 1141.2 | 1.83 | 1059 |
+| 1 | 48 / 14 | 5248.9 | 507.2 | 1.52 | 1040.7 |
+| 2 | 16 / 42 | 12395.4 | 1144 | 1.41 | 1042.2 |
+| 2 | 48 / 14 | 5274.2 | 539.4 | 1.62 | 1060.1 |
+| 3 | 16 / 42 | 12346.3 | 1126.7 | 1.46 | 1052.8 |
+| 3 | 48 / 14 | 4769.2 | 484.1 | 1.80 | 1041.6 |
+| 4 | 16 / 42 | 12400.8 | 1136.7 | 3.44 | 1051.9 |
+| 4 | 48 / 14 | 5148.1 | 534 | 1.88 | 1036.3 |
+| 5 | 16 / 42 | 12362.8 | 1068.2 | 1.30 | 1045.5 |
+| 5 | 48 / 14 | 5156.7 | 502.7 | 1.96 | 1031.6 |
+
+</details>
+
+现场结果取决于网卡、局域网和超时情况。跨网段申请临时地址的时间单独计入相应搜索。
