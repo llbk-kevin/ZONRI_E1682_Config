@@ -205,6 +205,9 @@ void checkLayout(HWND w, HWND list, int dpi) {
 }
 void exercise(HWND w) {
     check(text(w,109)==L"连接" && GetMenuItemCount(GetMenu(w))==3, "Chinese startup and native menu");
+    check(GetMenuItemCount(GetSubMenu(GetMenu(w), 0)) == 2, "settings menu items");
+    for (int id : {103, 108, 117})
+        check((GetWindowLongW(GetDlgItem(w, id), GWL_STYLE) & ES_NUMBER) != 0, "numeric port style");
     checkIcons(w);
     HWND list = GetDlgItem(w,106);
     for (int i = 0; i < 22; ++i) {
@@ -270,6 +273,39 @@ void exercise(HWND w) {
     { std::scoped_lock lock(urlMutex); check(openedUrl==repositoryUrl,"repository URL"); }
     command(dialog,IDOK);
     wait([&]{return !IsWindow(dialog);},"close About");
+    SendMessageW(w, WM_COMMAND, 504, 0);
+    check(SendDlgItemMessageW(w, 100, CB_GETCOUNT, 0, 0) >= 0, "adapter refresh");
+    SetWindowTextW(GetDlgItem(w, 107), L"bad-ip");
+    SendMessageW(w, WM_COMMAND, 109, 0);
+    check(text(w, 112).find(L"IPv4") != std::wstring::npos, "invalid host error status");
+    SetWindowTextW(GetDlgItem(w, 107), L"192.168.1.250");
+}
+void exerciseScan(HWND owner) {
+    ScanSettings settings{48, 14};
+    std::atomic<bool> passed{};
+    std::jthread tester([&] {
+        HWND dlg{};
+        try {
+            wait([&]{ return (dlg = find(L"#32770", IDC_WORKERS)) && !text(dlg, IDC_RECOMMENDED).empty(); }, "scan startup");
+            checkIcons(dlg);
+            checkCentered(owner, dlg);
+            if (screenshots) saveWindow(dlg, L"scan-zh");
+            SetDlgItemTextW(dlg, IDC_WORKERS, L"0");
+            SendDlgItemMessageW(dlg, IDOK, BM_CLICK, 0, 0);
+            wait([&]{ return !text(dlg, IDC_DIALOG_STATUS).empty(); }, "scan validation error");
+            SetDlgItemTextW(dlg, IDC_WORKERS, L"32");
+            wait([&]{ return text(dlg, IDC_DIALOG_STATUS).empty(); }, "scan status cleared on edit");
+            SendDlgItemMessageW(dlg, IDC_RECOMMENDED, BM_CLICK, 0, 0);
+            check(text(dlg, IDC_WORKERS) == L"48" && text(dlg, IDC_INTERVAL) == L"14", "scan recommended values");
+            SetDlgItemTextW(dlg, IDC_WORKERS, L"24");
+            SetDlgItemTextW(dlg, IDC_INTERVAL, L"30");
+            passed = true;
+        } catch (const std::exception& e) { std::cerr << e.what() << '\n'; }
+        if (dlg) command(dlg, passed ? IDOK : IDCANCEL);
+    });
+    const bool ok = scanDialog(owner, false, settings);
+    tester.join();
+    check(passed && ok && settings.concurrency == 24 && settings.intervalMs == 30, "scan dialog save");
 }
 void exerciseRestore(HWND owner, bool english, bool apply, int dpi = 0) {
     std::atomic<bool> passed{};
@@ -306,11 +342,14 @@ void exerciseRestore(HWND owner, bool english, bool apply, int dpi = 0) {
             }
             auto click=[&](int id){SendDlgItemMessageW(dlg,id,BM_CLICK,0,0);};
             click(IDC_FIRST_FIELD+4);
-            check(selected()==16 && IsWindowEnabled(GetDlgItem(dlg,IDOK)),"single restore");
+            check(selected()==16 && IsWindowEnabled(GetDlgItem(dlg,IDOK)) &&
+                  text(dlg,IDOK)==(english?L"Restore selected (1)":L"恢复所选 (1)"),"single restore");
             click(IDC_SELECT_ALL);
-            check(selected()==127 && text(dlg,IDC_SELECT_ALL)==(english?L"Clear all":L"取消全选"),"partial to all");
+            check(selected()==127 && text(dlg,IDC_SELECT_ALL)==(english?L"Clear all":L"取消全选") &&
+                  text(dlg,IDOK)==(english?L"Restore selected (7)":L"恢复所选 (7)"),"partial to all");
             click(IDC_SELECT_ALL);
-            check(selected()==0 && !IsWindowEnabled(GetDlgItem(dlg,IDOK)),"all to none");
+            check(selected()==0 && !IsWindowEnabled(GetDlgItem(dlg,IDOK)) &&
+                  text(dlg,IDOK)==(english?L"Restore selected":L"恢复所选"),"all to none");
             click(IDC_SELECT_ALL);
             passed=true;
         } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';}
@@ -351,6 +390,7 @@ int main() {
         resources();
         HWND owner=CreateWindowExW(0,L"STATIC",L"",WS_OVERLAPPEDWINDOW,100,100,760,500,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
         check(owner!=nullptr,"restore fixture window");
+        exerciseScan(owner);
         exerciseRestore(owner,false,false);
         MONITORINFO info{};
         info.cbSize=sizeof(info);

@@ -19,10 +19,10 @@ enum Control {
     progressBar = 130, progressText, scanNote, restart, restore, progressStill = 136,
     searchTitle = 200, configTitle, adapterLabel, scopeLabel, cidrLabel, searchPortLabel,
     hostLabel, portLabel, firstNetworkLabel, rangeLabel = firstNetworkLabel + 5, rateLabel,
-    chinese = 500, english, searchSettings, about
+    chinese = 500, english, searchSettings, about, refreshAdapters
 };
 constexpr UINT fitColumns = WM_APP + 2;
-constexpr int baseWidth = 880, baseHeight = 552;
+constexpr int baseWidth = 880, baseHeight = 568;
 
 std::wstring read(HWND control) {
     const int count = GetWindowTextLengthW(control);
@@ -41,7 +41,12 @@ std::optional<std::uint16_t> portNumber(const std::wstring& value) {
 class Window {
 public:
     Window(bool elevated, AddressService* service, AboutActions& update) : elevated_(elevated), service_(service), update_(update) {}
-    ~Window() { DeleteObject(font_); DeleteObject(headingFont_); }
+    ~Window() {
+        DeleteObject(font_);
+        DeleteObject(headingFont_);
+        DeleteObject(dirtyBrush_);
+        DeleteObject(infoBrush_);
+    }
     static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
         auto self = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (message == WM_NCCREATE) {
@@ -58,7 +63,26 @@ private:
     void set(int id, const std::wstring& value) {
         if (read(control(id)) != value) SetWindowTextW(control(id), value.c_str());
     }
-    void showError(const wchar_t* message) { statusText_ = message; renderStatus(); }
+    void showError(const wchar_t* message) {
+        statusError_ = true;
+        statusText_ = message;
+        renderStatus();
+    }
+    bool highContrast() const {
+        HIGHCONTRASTW hc{};
+        hc.cbSize = sizeof(hc);
+        return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+    }
+    COLORREF statusColor() const {
+        if (statusError_) return RGB(185, 28, 28);
+        switch (phase_) {
+        case Phase::ready: return RGB(16, 124, 65);
+        case Phase::restartPending: return RGB(161, 88, 0);
+        case Phase::busy:
+        case Phase::restarting: return RGB(0, 95, 184);
+        default: return RGB(95, 102, 112);
+        }
+    }
 
     void add(int id, const wchar_t* kind, const wchar_t* text, DWORD styles, DWORD extended = 0) {
         HWND item = CreateWindowExW(extended, kind, text, WS_CHILD | WS_VISIBLE | styles,
@@ -66,10 +90,10 @@ private:
                                     GetModuleHandleW(nullptr), nullptr);
         items_.push_back({item, std::wstring_view(kind) == L"EDIT" ? L"" : text});
     }
-    void label(int id, const wchar_t* text = L"") { add(id, L"STATIC", text, SS_NOPREFIX); }
-    void edit(int id, const wchar_t* text = L"") {
-        add(id, L"EDIT", text, WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE);
-        SendMessageW(control(id), EM_SETLIMITTEXT, 64, 0);
+    void label(int id, const wchar_t* text = L"", DWORD extra = 0) { add(id, L"STATIC", text, SS_NOPREFIX | extra); }
+    void edit(int id, const wchar_t* text = L"", bool numeric = false) {
+        add(id, L"EDIT", text, WS_TABSTOP | ES_AUTOHSCROLL | (numeric ? ES_NUMBER : 0), WS_EX_CLIENTEDGE);
+        SendMessageW(control(id), EM_SETLIMITTEXT, numeric ? 5 : 64, 0);
     }
     void button(int id, const wchar_t* text) { add(id, L"BUTTON", text, WS_TABSTOP | BS_PUSHBUTTON); }
     void combo(int id) { add(id, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL); }
@@ -77,7 +101,7 @@ private:
         SendMessageW(control(id), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
     }
     void choose(int id, int index) { SendMessageW(control(id), CB_SETCURSEL, index, 0); }
-    int selection(int id) { return static_cast<int>(SendMessageW(control(id), CB_GETCURSEL, 0, 0)); }
+    int selection(int id) const { return static_cast<int>(SendMessageW(control(id), CB_GETCURSEL, 0, 0)); }
 
     static constexpr wchar_t settingsKey[] = L"Software\\E1682Config";
     std::wstring preference(const wchar_t* name) const {
@@ -116,6 +140,7 @@ private:
         const bool wasEmpty = read(control(scanNote)).empty();
         set(scanNote, notes);
         if (wasEmpty != notes.empty()) arrange();
+        if (hits_.empty()) InvalidateRect(control(results), nullptr, TRUE);
     }
     void renderStatus() {
         auto text = tr(statusText_);
@@ -127,6 +152,28 @@ private:
             arrange();
         }
     }
+    void setTooltip(int id, const std::wstring& text) {
+        if (!tooltip_) return;
+        TOOLINFOW info{};
+        info.cbSize = sizeof(info);
+        info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        info.hwnd = hwnd_;
+        info.uId = reinterpret_cast<UINT_PTR>(control(id));
+        const bool exists = SendMessageW(tooltip_, TTM_GETTOOLINFOW, 0, reinterpret_cast<LPARAM>(&info)) != 0;
+        info.lpszText = const_cast<wchar_t*>(text.c_str());
+        SendMessageW(tooltip_, exists ? TTM_UPDATETIPTEXTW : TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
+    }
+    void populateAdapters(const std::wstring& preferredKey, bool physicalOnlyMatch = false) {
+        options_ = adapters();
+        SendMessageW(control(adapter), CB_RESETCONTENT, 0, 0);
+        int selected = 0;
+        for (int i = 0; i < static_cast<int>(options_.size()); ++i) {
+            const auto& a = options_[i];
+            option(adapter, (a.name + L" · " + formatIp(a.binding.source)).c_str());
+            if (!preferredKey.empty() && a.key == preferredKey && (!physicalOnlyMatch || a.physical)) selected = i;
+        }
+        if (!options_.empty()) choose(adapter, selected);
+    }
     void language() {
         CheckMenuRadioItem(languageMenu_, chinese, english, english_ ? english : chinese, MF_BYCOMMAND);
         SetWindowTextW(hwnd_, tr(L"E1682 配置工具 / E1682 Configuration").c_str());
@@ -134,6 +181,7 @@ private:
         ModifyMenuW(bar, 0, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(settingsMenu_), tr(L"设置 / Settings").c_str());
         ModifyMenuW(bar, 2, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(helpMenu_), tr(L"帮助 / Help").c_str());
         ModifyMenuW(settingsMenu_, searchSettings, MF_BYCOMMAND, searchSettings, tr(L"搜索参数… / Search settings…").c_str());
+        ModifyMenuW(settingsMenu_, refreshAdapters, MF_BYCOMMAND, refreshAdapters, tr(L"刷新网卡 / Refresh adapters").c_str());
         ModifyMenuW(helpMenu_, about, MF_BYCOMMAND, about, tr(L"关于… / About…").c_str());
         for (auto& item : items_)
             if (!item.caption.empty()) SetWindowTextW(item.handle, tr(item.caption).c_str());
@@ -152,6 +200,27 @@ private:
         option(scope, tr(L"自定义 / Custom subnet").c_str());
         choose(scope, selected);
         SendMessageW(control(scope), CB_SETDROPPEDWIDTH, scale(300), 0);
+        auto cue = [&](int id, const wchar_t* value) {
+            SendMessageW(control(id), EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(value));
+        };
+        cue(subnet, L"192.168.1.0/24");
+        cue(searchPort, L"6000");
+        cue(host, L"192.168.1.250");
+        cue(port, L"6000");
+        cue(newIp, L"192.168.1.250");
+        cue(newPort, L"6000");
+        cue(gateway, L"192.168.1.1");
+        cue(mask, L"255.255.255.0");
+        cue(mac, L"AA-BB-CC-DD-EE-FF");
+        cue(rate, L"1.984–200 kS/s");
+        setTooltip(scope, tr(L"推荐范围会同时扫描 192.168.0.* 与 192.168.1.*，并优先当前网卡所在网段 / Recommended scans both 192.168.0.* and 192.168.1.*, starting with the adapter's subnet"));
+        setTooltip(subnet, tr(L"输入 CIDR 网段（/24 至 /30），例如 192.168.1.0/24 / Enter an IPv4 CIDR subnet from /24 to /30, e.g. 192.168.1.0/24"));
+        setTooltip(networkApply, tr(L"第 1 次点击发送网络参数，按钮变为“重启生效”后再点击以重启并核验新地址 / First click sends network settings; click again when it becomes Restart to apply"));
+        setTooltip(restart, tr(L"直接重启当前已连接的 E1682 设备 / Soft-restart the currently connected E1682 device"));
+        setTooltip(restore, tr(L"选择需要恢复为出厂默认值的参数项目 / Choose individual settings to restore to factory defaults"));
+        setTooltip(mac, tr(L"修改后随网络参数一起生效；未修改时保持设备当前 MAC / Applied with network settings when edited; otherwise keeps current MAC"));
+        setTooltip(rate, tr(L"有效采样率范围约 1.984–200 kS/s，应用后立即保存为上电配置 / Valid range: ~1.984–200 kS/s; saved for startup once applied"));
+        if (hits_.empty()) InvalidateRect(control(results), nullptr, TRUE);
         renderStatus();
         renderProgress();
         renderDeviceDetails();
@@ -163,11 +232,18 @@ private:
         const auto workers = portNumber(preference(L"ScanWorkers"));
         const auto interval = portNumber(preference(L"ScanIntervalMs"));
         if (workers && interval && ScanSettings{*workers, *interval}.valid()) scanSettings_ = {*workers, *interval};
+        dirtyBrush_ = CreateSolidBrush(RGB(255, 250, 232));
+        infoBrush_ = CreateSolidBrush(RGB(246, 248, 250));
+        tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                                   WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                                   CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                   hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);
         HMENU bar = CreateMenu();
         settingsMenu_ = CreatePopupMenu();
         languageMenu_ = CreatePopupMenu();
         helpMenu_ = CreatePopupMenu();
         AppendMenuW(settingsMenu_, MF_STRING, searchSettings, L"搜索参数…");
+        AppendMenuW(settingsMenu_, MF_STRING, refreshAdapters, L"刷新网卡");
         AppendMenuW(languageMenu_, MF_STRING, chinese, L"简体中文");
         AppendMenuW(languageMenu_, MF_STRING, english, L"English");
         AppendMenuW(helpMenu_, MF_STRING, about, L"关于…");
@@ -185,14 +261,15 @@ private:
         label(cidrLabel, L"自定义网段 / IPv4 subnet");
         edit(subnet, L"192.168.1.0/24");
         label(searchPortLabel, L"搜索端口 / Search port");
-        edit(searchPort, L"6000");
+        edit(searchPort, L"6000", true);
         button(search, L"搜索 / Search");
         add(progressBar, PROGRESS_CLASSW, L"", PBS_SMOOTH);
         add(progressStill, PROGRESS_CLASSW, L"", PBS_SMOOTH);
         SetWindowTheme(control(progressStill), L"", L"");
         SendMessageW(control(progressStill), PBM_SETBARCOLOR, 0, GetSysColor(COLOR_GRAYTEXT));
-        label(progressText);
-        add(results, WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, WS_EX_CLIENTEDGE);
+        label(progressText, L"", SS_RIGHT);
+        add(results, WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, WS_EX_CLIENTEDGE);
+        SetWindowTheme(control(results), L"Explorer", nullptr);
         ListView_SetExtendedListViewStyle(control(results), LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         for (int i = 0; i < 4; ++i) {
             LVCOLUMNW c{};
@@ -205,7 +282,7 @@ private:
         label(hostLabel, L"设备 IP / Device IP");
         edit(host, L"192.168.1.250");
         label(portLabel, L"端口 / Port");
-        edit(port, L"6000");
+        edit(port, L"6000", true);
         button(connect, L"连接 / Connect");
         button(cancel, L"断开 / Disconnect");
         label(status);
@@ -217,7 +294,7 @@ private:
                               L"子网掩码 / Subnet mask", L"MAC 地址 / MAC address"};
         for (int i = 0; i < 5; ++i) {
             label(firstNetworkLabel + i, names[i]);
-            edit(newIp + i);
+            edit(newIp + i, L"", (newIp + i) == newPort);
         }
         button(networkApply, L"应用网络 / Apply network");
         label(rangeLabel, L"输入量程 / Input range");
@@ -228,15 +305,7 @@ private:
         label(rateLabel, L"采样率（kS/s） / Sample rate (kS/s)");
         edit(rate);
         button(rateApply, L"应用 / Apply");
-        options_ = adapters();
-        const auto last = preference(L"Adapter");
-        int selected = 0;
-        for (int i = 0; i < static_cast<int>(options_.size()); ++i) {
-            const auto& a = options_[i];
-            option(adapter, (a.name + L" · " + formatIp(a.binding.source)).c_str());
-            if (a.key == last && a.physical) selected = i;
-        }
-        if (!options_.empty()) choose(adapter, selected);
+        populateAdapters(preference(L"Adapter"), true);
         fontAndLayout(GetDpiForWindow(hwnd_));
         language();
         session_ = std::make_unique<Session>(elevated_, [this] { PostMessageW(hwnd_, changed, 0, 0); }, service_);
@@ -253,11 +322,15 @@ private:
         headingFont_ = CreateFontIndirectW(&metrics.lfMessageFont);
         for (auto& item : items_) {
             const auto id = GetDlgCtrlID(item.handle);
-            const auto font = id == searchTitle || id == configTitle ? headingFont_ : font_;
+            const auto font = (id == searchTitle || id == configTitle || id == status) ? headingFont_ : font_;
             SendMessageW(item.handle, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         }
         DeleteObject(oldFont);
         DeleteObject(oldHeading);
+        if (tooltip_) {
+            SendMessageW(tooltip_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE);
+            SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, scale(300));
+        }
         setWindowIcons(hwnd_, dpi_);
         arrange();
     }
@@ -279,14 +352,15 @@ private:
         GetTextMetricsW(dc, &tm);
         const int line = (tm.tmHeight * 96 + dpi_ - 1) / dpi_;
         const int field = std::max(25, line + 6), btn = std::max(27, line + 8);
-        auto wrappedHeight = [&](int id, int available) {
+        auto wrappedHeight = [&](int id, int available, HFONT measureFont) {
+            SelectObject(dc, measureFont);
             const auto value = read(control(id));
             RECT r{0, 0, scale(available), 0};
             DrawTextW(dc, value.c_str(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
             return std::max<int>(line, (r.bottom * 96 + static_cast<int>(dpi_) - 1) / static_cast<int>(dpi_));
         };
-        const int statusHeight = wrappedHeight(status, col);
-        const int noteHeight = read(control(scanNote)).empty() ? 0 : wrappedHeight(scanNote, right - x) + 4;
+        const int statusHeight = wrappedHeight(status, col, headingFont_);
+        const int noteHeight = read(control(scanNote)).empty() ? 0 : wrappedHeight(scanNote, right - x, font_) + 4;
         SelectObject(dc, headingFont_);
         HDWP batch = BeginDeferWindowPos(static_cast<int>(items_.size()));
         auto place = [&](int id, int left, int top, int w, int h) {
@@ -324,17 +398,18 @@ private:
         place(searchPortLabel, portX, 29, portWidth, line);
         place(searchPort, portX, controlsY, portWidth, field);
         place(search, x, searchY, 108, btn);
-        const int barX = x + 108 + gap, countX = right - 213;
+        const int barX = x + 108 + gap, countX = right - 224;
         for (int id : {progressBar, progressStill}) place(id, barX, searchY + (btn - 14) / 2, countX - gap - barX, 14);
         place(progressText, countX, searchY + (btn - line) / 2, right - countX, line);
 
         // Anchor the settings grid to the bottom; the list receives any extra window height.
         const int adcY = height - edge - inset - btn, dividerY = adcY - 10;
         const int connectOffset = line + 5 + field + 7, stateOffset = connectOffset + btn + 7;
-        const int lastReadOffset = stateOffset + statusHeight + 1;
-        const int maintenanceOffset = lastReadOffset + line + 8, infoOffset = maintenanceOffset + btn + 7;
+        const int lastReadOffset = stateOffset + statusHeight + 2;
+        const int maintenanceOffset = lastReadOffset + line + 8, infoOffset = maintenanceOffset + btn + 8;
         const int rowPitch = field + 7;
-        const int bodyHeight = std::max(infoOffset + 3 * line + 3, 5 * rowPitch + btn);
+        const int cardHeight = 3 * line + 15;
+        const int bodyHeight = std::max(infoOffset + cardHeight, 5 * rowPitch + btn);
         const int bodyY = dividerY - 10 - bodyHeight, titleY = bodyY - line - 10;
         const int searchBottom = titleY - 10;
         place(results, x, listY, right - x, std::max(24, searchBottom - 10 - noteHeight - listY));
@@ -352,7 +427,8 @@ private:
         place(lastRead, x, bodyY + lastReadOffset, col, line);
         place(restart, x, bodyY + maintenanceOffset, 114, btn);
         place(restore, x + 114 + gap, bodyY + maintenanceOffset, 152, btn);
-        place(identity, x, bodyY + infoOffset, col, 3 * line + 3);
+        infoCard_ = {scale(x), scale(bodyY + infoOffset), scale(x + col), scale(bodyY + infoOffset + cardHeight)};
+        place(identity, x + 8, bodyY + infoOffset + 6, col - 16, 3 * line + 3);
 
         constexpr int labelWidth = 110;
         for (int i = 0; i < 5; ++i) {
@@ -381,22 +457,54 @@ private:
         RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
     void paintSections(HDC dc) const {
-        SetDCBrushColor(dc, GetSysColor(COLOR_3DSHADOW));
-        auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        if (highContrast()) {
+            SetDCBrushColor(dc, GetSysColor(COLOR_3DSHADOW));
+            auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+            for (int i = 0; i < 2; ++i) {
+                RECT caption{};
+                if (!GetWindowRect(control(i ? configTitle : searchTitle), &caption)) continue;
+                MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&caption), 2);
+                const int saved = SaveDC(dc);
+                ExcludeClipRect(dc, caption.left - scale(4), caption.top, caption.right, caption.bottom);
+                FrameRect(dc, &frames_[i], brush);
+                RestoreDC(dc, saved);
+            }
+            const auto& lower = frames_[1];
+            RECT vertical{middleX_, lower.top + scale(9), middleX_ + 1, lower.bottom - scale(4)};
+            RECT horizontal{lower.left + 1, dividerY_, lower.right - 1, dividerY_ + 1};
+            FillRect(dc, &vertical, brush);
+            FillRect(dc, &horizontal, brush);
+            return;
+        }
+        HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(204, 210, 218));
+        HPEN dividerPen = CreatePen(PS_SOLID, 1, RGB(218, 222, 228));
+        HGDIOBJ oldPen = SelectObject(dc, borderPen);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        const int radius = scale(6);
         for (int i = 0; i < 2; ++i) {
             RECT caption{};
             if (!GetWindowRect(control(i ? configTitle : searchTitle), &caption)) continue;
             MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&caption), 2);
             const int saved = SaveDC(dc);
-            ExcludeClipRect(dc, caption.left - scale(4), caption.top, caption.right, caption.bottom);
-            FrameRect(dc, &frames_[i], brush);
+            ExcludeClipRect(dc, caption.left - scale(5), caption.top, caption.right + scale(2), caption.bottom);
+            RoundRect(dc, frames_[i].left, frames_[i].top, frames_[i].right, frames_[i].bottom, radius, radius);
             RestoreDC(dc, saved);
         }
         const auto& lower = frames_[1];
-        RECT vertical{middleX_, lower.top + scale(9), middleX_ + 1, lower.bottom - scale(4)};
-        RECT horizontal{lower.left + 1, dividerY_, lower.right - 1, dividerY_ + 1};
-        FillRect(dc, &vertical, brush);
-        FillRect(dc, &horizontal, brush);
+        SelectObject(dc, dividerPen);
+        MoveToEx(dc, middleX_, lower.top + scale(10), nullptr);
+        LineTo(dc, middleX_, lower.bottom - scale(10));
+        MoveToEx(dc, lower.left + scale(10), dividerY_, nullptr);
+        LineTo(dc, lower.right - scale(10), dividerY_);
+        if (infoCard_.right > infoCard_.left && infoCard_.bottom > infoCard_.top) {
+            SelectObject(dc, infoBrush_);
+            const int cardRadius = scale(4);
+            RoundRect(dc, infoCard_.left, infoCard_.top, infoCard_.right, infoCard_.bottom, cardRadius, cardRadius);
+        }
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(borderPen);
+        DeleteObject(dividerPen);
     }
     void resizeColumns() {
         HWND list = control(results);
@@ -424,6 +532,7 @@ private:
         const bool offline = phase_ == Phase::offline;
         const bool ready = phase_ == Phase::ready && current_.has_value();
         for (int id : {adapter, scope, searchPort, subnet}) EnableWindow(control(id), !scanning_);
+        EnableMenuItem(settingsMenu_, refreshAdapters, MF_BYCOMMAND | (scanning_ ? MF_GRAYED : MF_ENABLED));
         EnableWindow(control(search), !options_.empty() && !stopping_);
         set(search, tr(scanning_ ? L"停止搜索 / Stop search" : L"搜索 / Search"));
         for (int id : {host, port, connect}) EnableWindow(control(id), offline);
@@ -486,9 +595,25 @@ private:
             case EventKind::state:
                 phase_ = event.phase;
                 statusText_ = event.text;
+                statusError_ = (phase_ == Phase::offline &&
+                                statusText_.find(L"未连接 / Disconnected") == std::wstring::npos &&
+                                statusText_.find(L"已断开或取消 / Disconnected or cancelled") == std::wstring::npos) ||
+                               (phase_ == Phase::ready && (
+                                statusText_.find(L"无效") != std::wstring::npos ||
+                                statusText_.find(L"失败") != std::wstring::npos ||
+                                statusText_.find(L"超时") != std::wstring::npos ||
+                                statusText_.find(L"不符") != std::wstring::npos ||
+                                statusText_.find(L"已被使用") != std::wstring::npos ||
+                                statusText_.find(L"invalid") != std::wstring::npos ||
+                                statusText_.find(L"Invalid") != std::wstring::npos ||
+                                statusText_.find(L"failed") != std::wstring::npos ||
+                                statusText_.find(L"timed out") != std::wstring::npos ||
+                                statusText_.find(L"mismatch") != std::wstring::npos ||
+                                statusText_.find(L"in use") != std::wstring::npos));
                 renderStatus();
                 if (phase_ == Phase::offline) {
                     current_.reset();
+                    clearDirty();
                     renderDeviceDetails();
                 }
                 break;
@@ -537,7 +662,30 @@ private:
     }
     void clearApplied(Fields fields) {
         constexpr int ids[]{newIp, newPort, gateway, mask, mac, range, rate};
-        for (int i = 0; i < 7; ++i) if (fields & (1u << i)) dirty_.erase(ids[i]);
+        for (int i = 0; i < 7; ++i) {
+            if ((fields & (1u << i)) && dirty_.erase(ids[i]) && ids[i] != range)
+                InvalidateRect(control(ids[i]), nullptr, TRUE);
+        }
+    }
+    void clearDirty() {
+        for (int id : dirty_)
+            if (id != range) InvalidateRect(control(id), nullptr, TRUE);
+        dirty_.clear();
+    }
+    bool matchesCurrent(int id) const {
+        if (!current_) return false;
+        const auto& net = pending_ ? *pending_ : current_->network;
+        const auto text = read(control(id));
+        switch (id) {
+        case newIp: return text == formatIp(net.endpoint.ip);
+        case newPort: return text == std::to_wstring(net.endpoint.port);
+        case gateway: return text == formatIp(net.gateway);
+        case mask: return text == formatIp(net.mask);
+        case mac: return text == formatHex(net.mac);
+        case rate: return text == (current_->divider ? formatRate(current_->divider) : L"");
+        case range: return selection(range) == ((current_->range == 1 || current_->range == 2) ? current_->range - 1 : -1);
+        default: return false;
+        }
     }
     void submit(Job job, Phase next = Phase::busy) {
         phase_ = next;
@@ -572,6 +720,11 @@ private:
             ranges.push_back(*value);
             set(subnet, formatIp(value->base) + L"/" + std::to_wstring(value->prefix));
         }
+        if (statusError_ && phase_ == Phase::offline) {
+            statusError_ = false;
+            statusText_ = L"未连接 / Disconnected";
+            renderStatus();
+        }
         hits_.clear();
         ListView_DeleteAllItems(control(results));
         progress_ = {};
@@ -603,7 +756,7 @@ private:
                 }
             }
         }
-        dirty_.clear();
+        clearDirty();
         set(host, formatIp(*ip));
         set(port, std::to_wstring(*p));
         Job job{Action::connect, target};
@@ -645,14 +798,69 @@ private:
             }
             return;
         }
+        if (id == refreshAdapters) {
+            if (scanning_) return;
+            const int cur = selection(adapter);
+            const std::wstring currentKey = (cur >= 0 && cur < static_cast<int>(options_.size()))
+                ? options_[cur].key : preference(L"Adapter");
+            populateAdapters(currentKey);
+            enable();
+            return;
+        }
         if (id == about) { aboutDialog(hwnd_, english_, update_); return; }
+        if (id == IDOK) {
+            HWND focus = GetFocus();
+            if (!focus) return;
+            HWND parent = GetParent(focus);
+            const int targetId = parent == hwnd_ ? GetDlgCtrlID(focus) : (parent ? GetDlgCtrlID(parent) : 0);
+            switch (targetId) {
+            case adapter:
+            case scope:
+            case subnet:
+            case searchPort:
+                if (!scanning_ && IsWindowEnabled(control(search))) findDevices();
+                break;
+            case results:
+                if (phase_ == Phase::offline) {
+                    const int index = ListView_GetNextItem(control(results), -1, LVNI_SELECTED);
+                    if (index >= 0 && static_cast<std::size_t>(index) < hits_.size()) {
+                        set(host, formatIp(hits_[index].target.endpoint.ip));
+                        set(port, std::to_wstring(hits_[index].target.endpoint.port));
+                        connectDevice();
+                    }
+                }
+                break;
+            case host:
+            case port:
+                if (phase_ == Phase::offline) connectDevice();
+                break;
+            case newIp:
+            case newPort:
+            case gateway:
+            case mask:
+            case mac:
+                if (IsWindowEnabled(control(networkApply))) action(networkApply, BN_CLICKED);
+                break;
+            case range:
+                if (IsWindowEnabled(control(rangeApply))) action(rangeApply, BN_CLICKED);
+                break;
+            case rate:
+                if (IsWindowEnabled(control(rateApply))) action(rateApply, BN_CLICKED);
+                break;
+            }
+            return;
+        }
         if (id == adapter && notification == CBN_SELCHANGE && selection(adapter) >= 0)
             savePreference(L"Adapter", options_[selection(adapter)].key);
         if (id == scope && notification == CBN_SELCHANGE) { arrange(); return; }
         const bool edited = ((id >= newIp && id <= mac) || id == rate) && notification == EN_CHANGE;
         if (edited || (id == range && notification == CBN_SELCHANGE)) {
             if (!filling_ && current_ && phase_ == Phase::ready) {
-                dirty_.insert(id);
+                const bool wasDirty = dirty_.contains(id);
+                if (matchesCurrent(id)) dirty_.erase(id);
+                else dirty_.insert(id);
+                if (wasDirty != dirty_.contains(id) && id != range)
+                    InvalidateRect(control(id), nullptr, TRUE);
                 enable();
             }
             return;
@@ -712,9 +920,44 @@ private:
         case fitColumns: resizeColumns(); return 0;
         case WM_SYSCOLORCHANGE:
             menuColors();
+            DeleteObject(dirtyBrush_);
+            DeleteObject(infoBrush_);
+            dirtyBrush_ = CreateSolidBrush(RGB(255, 250, 232));
+            infoBrush_ = CreateSolidBrush(RGB(246, 248, 250));
             SendMessageW(control(progressStill), PBM_SETBARCOLOR, 0, GetSysColor(COLOR_GRAYTEXT));
             DrawMenuBar(hwnd_);
+            RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
             return 0;
+        case WM_CTLCOLORSTATIC: {
+            if (highContrast()) return DefWindowProcW(hwnd_, message, wparam, lparam);
+            auto dc = reinterpret_cast<HDC>(wparam);
+            const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lparam));
+            if (id == identity) {
+                SetBkColor(dc, RGB(246, 248, 250));
+                SetTextColor(dc, RGB(52, 62, 74));
+                return reinterpret_cast<LRESULT>(infoBrush_);
+            }
+            SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
+            COLORREF color = GetSysColor(COLOR_WINDOWTEXT);
+            if (id == searchTitle || id == configTitle) color = RGB(24, 56, 102);
+            else if (id == status) color = statusColor();
+            else if (id == lastRead || id == progressText) color = RGB(90, 98, 110);
+            else if (id == scanNote) color = RGB(154, 88, 0);
+            SetTextColor(dc, color);
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+        }
+        case WM_CTLCOLOREDIT: {
+            if (highContrast()) return DefWindowProcW(hwnd_, message, wparam, lparam);
+            auto editHwnd = reinterpret_cast<HWND>(lparam);
+            const int id = GetDlgCtrlID(editHwnd);
+            if (dirty_.contains(id) && IsWindowEnabled(editHwnd)) {
+                auto dc = reinterpret_cast<HDC>(wparam);
+                SetBkColor(dc, RGB(255, 250, 232));
+                SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+                return reinterpret_cast<LRESULT>(dirtyBrush_);
+            }
+            return DefWindowProcW(hwnd_, message, wparam, lparam);
+        }
         case WM_GETMINMAXINFO: {
             auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
             RECT rect{0, 0, scale(baseWidth), scale(baseHeight)};
@@ -731,12 +974,52 @@ private:
         }
         case WM_NOTIFY: {
             const auto* note = reinterpret_cast<NMHDR*>(lparam);
-            if (note->idFrom == results && (note->code == LVN_ITEMCHANGED || note->code == NM_DBLCLK)) {
-                const int index = ListView_GetNextItem(control(results), -1, LVNI_SELECTED);
-                if (index >= 0 && static_cast<std::size_t>(index) < hits_.size() && phase_ == Phase::offline) {
-                    set(host, formatIp(hits_[index].target.endpoint.ip));
-                    set(port, std::to_wstring(hits_[index].target.endpoint.port));
-                    if (note->code == NM_DBLCLK) connectDevice();
+            if (note->idFrom == results) {
+                if (note->code == LVN_ITEMCHANGED || note->code == NM_DBLCLK || note->code == NM_RETURN) {
+                    const int index = ListView_GetNextItem(control(results), -1, LVNI_SELECTED);
+                    if (index >= 0 && static_cast<std::size_t>(index) < hits_.size() && phase_ == Phase::offline) {
+                        set(host, formatIp(hits_[index].target.endpoint.ip));
+                        set(port, std::to_wstring(hits_[index].target.endpoint.port));
+                        if (note->code == NM_DBLCLK || note->code == NM_RETURN) connectDevice();
+                    }
+                } else if (note->code == NM_CUSTOMDRAW) {
+                    auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lparam);
+                    if (cd->nmcd.dwDrawStage == CDDS_PREPAINT)
+                        return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+                    if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                        if (!highContrast() && (cd->nmcd.dwItemSpec & 1))
+                            cd->clrTextBk = RGB(247, 249, 252);
+                        return CDRF_NEWFONT;
+                    }
+                    if (cd->nmcd.dwDrawStage == CDDS_POSTPAINT && ListView_GetItemCount(control(results)) == 0) {
+                        RECT area{};
+                        GetClientRect(control(results), &area);
+                        HWND header = ListView_GetHeader(control(results));
+                        if (header) {
+                            RECT hRect{};
+                            GetWindowRect(header, &hRect);
+                            area.top += hRect.bottom - hRect.top;
+                        }
+                        if (area.bottom > area.top + scale(8)) {
+                            const auto hint = tr(
+                                scanning_
+                                    ? L"正在搜索局域网中的 E1682 设备… / Searching for E1682 devices…"
+                                    : (progress_.total > 0
+                                        ? L"未发现设备，请检查网卡、网段或端口设置 / No devices found. Check the adapter, subnet, or port."
+                                        : L"点击“搜索”发现设备，双击结果即可连接 / Click Search to discover devices, then double-click a result to connect"));
+                            HGDIOBJ oldFont = SelectObject(cd->nmcd.hdc, font_);
+                            const int oldMode = SetBkMode(cd->nmcd.hdc, TRANSPARENT);
+                            const COLORREF oldColor = SetTextColor(cd->nmcd.hdc,
+                                highContrast() ? GetSysColor(COLOR_GRAYTEXT) : RGB(120, 128, 138));
+                            InflateRect(&area, -scale(16), -scale(8));
+                            DrawTextW(cd->nmcd.hdc, hint.c_str(), -1, &area,
+                                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                            SetTextColor(cd->nmcd.hdc, oldColor);
+                            SetBkMode(cd->nmcd.hdc, oldMode);
+                            SelectObject(cd->nmcd.hdc, oldFont);
+                        }
+                        return CDRF_DODEFAULT;
+                    }
                 }
             }
             return 0;
@@ -752,12 +1035,13 @@ private:
         default: return DefWindowProcW(hwnd_, message, wparam, lparam);
         }
     }
-    HWND hwnd_{};
+    HWND hwnd_{}, tooltip_{};
     HFONT font_{}, headingFont_{};
-    RECT frames_[2]{};
+    HBRUSH dirtyBrush_{}, infoBrush_{};
+    RECT frames_[2]{}, infoCard_{};
     int middleX_{}, dividerY_{};
     UINT dpi_{96};
-    bool elevated_{}, english_{}, scanning_{}, stopping_{}, filling_{};
+    bool elevated_{}, english_{}, scanning_{}, stopping_{}, filling_{}, statusError_{};
     AddressService* service_{};
     ScanSettings scanSettings_{};
     HMENU settingsMenu_{}, languageMenu_{}, helpMenu_{};
@@ -776,7 +1060,7 @@ private:
 }
 
 int e1682::runWindow(HINSTANCE instance, int show, bool elevated, AddressService* service, AboutActions& update) {
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_LINK_CLASS};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_LINK_CLASS | ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
     WNDCLASSEXW type{};
     type.cbSize = sizeof(type);

@@ -21,8 +21,25 @@ struct Dialog {
     bool waiting{};
     HFONT nameFont{};
     UINT dpi{96};
+    COLORREF statusColor{};
+    bool customStatusColor{};
     const wchar_t* tr(const wchar_t* zh, const wchar_t* english) const { return en ? english : zh; }
 };
+bool highContrast() {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+}
+BOOL paintDialogSurface(HWND hwnd, HDC dc, int footerId) {
+    RECT rect{}, footer{};
+    GetClientRect(hwnd, &rect);
+    GetWindowRect(GetDlgItem(hwnd, footerId), &footer);
+    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&footer), 2);
+    FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
+    rect.top = footer.top;
+    FillRect(dc, &rect, GetSysColorBrush(COLOR_BTNFACE));
+    return TRUE;
+}
 void centerOnOwner(HWND hwnd) {
     const auto owner = GetWindow(hwnd, GW_OWNER);
     RECT parent{}, dialog{};
@@ -66,7 +83,22 @@ INT_PTR CALLBACK scanProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
         fillScan(hwnd, d->settings);
         return TRUE;
     }
+    if (msg == WM_CTLCOLORDLG) return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_WINDOW));
+    if (msg == WM_CTLCOLORSTATIC) {
+        auto dc = reinterpret_cast<HDC>(w);
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(param));
+        SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+        SetTextColor(dc, (!highContrast() && id == IDC_DIALOG_STATUS)
+                             ? RGB(185, 28, 28)
+                             : GetSysColor(COLOR_WINDOWTEXT));
+        return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_WINDOW));
+    }
+    if (msg == WM_ERASEBKGND) return paintDialogSurface(hwnd, reinterpret_cast<HDC>(w), IDC_SCAN_FOOTER);
     if (msg == WM_COMMAND) {
+        if ((LOWORD(w) == IDC_WORKERS || LOWORD(w) == IDC_INTERVAL) && HIWORD(w) == EN_CHANGE) {
+            caption(hwnd, IDC_DIALOG_STATUS, L"");
+            return TRUE;
+        }
         switch (LOWORD(w)) {
         case IDC_RECOMMENDED: fillScan(hwnd, {}); caption(hwnd, IDC_DIALOG_STATUS, L""); return TRUE;
         case IDOK: {
@@ -86,17 +118,36 @@ INT_PTR CALLBACK scanProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
     }
     return FALSE;
 }
+void restoreHeaderFont(HWND hwnd, Dialog& d) {
+    LOGFONTW font{};
+    GetObjectW(reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0)), sizeof(font), &font);
+    font.lfWeight = FW_SEMIBOLD;
+    const auto old = d.nameFont;
+    d.nameFont = CreateFontIndirectW(&font);
+    for (int id : {IDC_LABEL1, IDC_LABEL2})
+        SendDlgItemMessageW(hwnd, id, WM_SETFONT, reinterpret_cast<WPARAM>(d.nameFont), TRUE);
+    DeleteObject(old);
+}
 void restoreSelection(HWND hwnd, Dialog& d) {
     d.fields = 0;
-    for (int i = 0; i < 7; ++i)
-        if (IsDlgButtonChecked(hwnd, IDC_FIRST_FIELD + i) == BST_CHECKED) d.fields |= 1u << i;
+    int count = 0;
+    for (int i = 0; i < 7; ++i) {
+        if (IsDlgButtonChecked(hwnd, IDC_FIRST_FIELD + i) == BST_CHECKED) {
+            d.fields |= 1u << i;
+            ++count;
+        }
+    }
     const auto label = d.fields == 0x7f ? d.tr(L"取消全选", L"Clear all") : d.tr(L"全选", L"Select all");
     caption(hwnd, IDC_SELECT_ALL, label);
+    std::wstring okLabel = d.tr(L"恢复所选", L"Restore selected");
+    if (count > 0) okLabel += L" (" + std::to_wstring(count) + L")";
+    caption(hwnd, IDOK, okLabel.c_str());
     EnableWindow(GetDlgItem(hwnd, IDOK), d.fields != 0);
 }
 INT_PTR CALLBACK restoreProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
     const auto d = context(hwnd, msg, w, param);
     if (!d) return FALSE;
+    constexpr UINT refreshLayout = WM_APP + 10;
     if (msg == WM_INITDIALOG) {
         SetWindowTextW(hwnd, d->tr(L"恢复默认设置", L"Restore default settings"));
         caption(hwnd, IDC_LABEL1, d->tr(L"参数", L"Parameter"));
@@ -107,11 +158,25 @@ INT_PTR CALLBACK restoreProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
         for (int i = 0; i < 7; ++i) caption(hwnd, IDC_FIRST_FIELD+i, names[i]);
         caption(hwnd, IDC_RANGE_TARGET, L"±10 V");
         caption(hwnd, IDC_MAC_TARGET, d->tr(L"设备预存 MAC", L"Device's stored MAC"));
-        caption(hwnd, IDOK, d->tr(L"恢复所选", L"Restore selected"));
         caption(hwnd, IDCANCEL, d->tr(L"取消", L"Cancel"));
+        restoreHeaderFont(hwnd, *d);
         restoreSelection(hwnd, *d);
         return TRUE;
     }
+    if (msg == WM_DPICHANGED) PostMessageW(hwnd, refreshLayout, 0, 0);
+    if (msg == refreshLayout) { restoreHeaderFont(hwnd, *d); return TRUE; }
+    if (msg == WM_CTLCOLORDLG) return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_WINDOW));
+    if (msg == WM_CTLCOLORSTATIC) {
+        auto dc = reinterpret_cast<HDC>(w);
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(param));
+        const bool isTarget = id == 640 || id == 641 || id == 642 || id == 643 ||
+            id == IDC_MAC_TARGET || id == IDC_RANGE_TARGET || id == 646;
+        SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+        SetTextColor(dc, (!highContrast() && isTarget) ? RGB(75, 85, 99) : GetSysColor(COLOR_WINDOWTEXT));
+        return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_WINDOW));
+    }
+    if (msg == WM_ERASEBKGND) return paintDialogSurface(hwnd, reinterpret_cast<HDC>(w), IDC_RESTORE_FOOTER);
+    if (msg == WM_DESTROY) { DeleteObject(d->nameFont); d->nameFont = nullptr; }
     if (msg == WM_COMMAND) {
         if (LOWORD(w) == IDC_SELECT_ALL && HIWORD(w) == BN_CLICKED) {
             const UINT state = d->fields == 0x7f ? BST_UNCHECKED : BST_CHECKED;
@@ -180,21 +245,17 @@ INT_PTR CALLBACK aboutProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
     if (msg == WM_CTLCOLORDLG) return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_WINDOW));
     if (msg == WM_CTLCOLORSTATIC) {
         auto dc = reinterpret_cast<HDC>(w);
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(param));
         SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+        COLORREF color = GetSysColor(COLOR_WINDOWTEXT);
+        if (!highContrast()) {
+            if (id == IDC_VERSION) color = RGB(96, 104, 116);
+            else if (id == IDC_DIALOG_STATUS && d->customStatusColor) color = d->statusColor;
+        }
+        SetTextColor(dc, color);
         return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_WINDOW));
     }
-    if (msg == WM_ERASEBKGND) {
-        RECT rect{}, footer{};
-        GetClientRect(hwnd, &rect);
-        GetWindowRect(GetDlgItem(hwnd, IDC_ABOUT_FOOTER), &footer);
-        MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&footer), 2);
-        auto dc = reinterpret_cast<HDC>(w);
-        FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
-        rect.top = footer.top;
-        FillRect(dc, &rect, GetSysColorBrush(COLOR_BTNFACE));
-        return TRUE;
-    }
+    if (msg == WM_ERASEBKGND) return paintDialogSurface(hwnd, reinterpret_cast<HDC>(w), IDC_ABOUT_FOOTER);
     if (msg == WM_DRAWITEM && w == IDC_ABOUT_ICON) {
         auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(param);
         const auto& r = item.rcItem;
@@ -208,13 +269,20 @@ INT_PTR CALLBACK aboutProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
         const auto& link = *reinterpret_cast<NMHDR*>(param);
         if (link.idFrom != IDC_ABOUT_LINKS || (link.code != NM_CLICK && link.code != NM_RETURN)) return FALSE;
         if (reinterpret_cast<NMLINK*>(param)->item.iLink == 0) {
-            if (!d->actions->open(hwnd, repositoryUrl))
+            if (!d->actions->open(hwnd, repositoryUrl)) {
+                d->customStatusColor = true;
+                d->statusColor = RGB(185, 28, 28);
                 caption(hwnd, IDC_DIALOG_STATUS, d->tr(L"无法打开浏览器", L"Could not open browser"));
+                InvalidateRect(GetDlgItem(hwnd, IDC_DIALOG_STATUS), nullptr, TRUE);
+            }
         } else if (!d->waiting) {
             if (!d->actions->result.valid() || d->actions->result.wait_for(0ms) == std::future_status::ready)
                 d->actions->result = std::async(std::launch::async, d->actions->check);
             d->waiting = true;
+            d->customStatusColor = true;
+            d->statusColor = RGB(96, 104, 116);
             caption(hwnd, IDC_DIALOG_STATUS, d->tr(L"正在检查…", L"Checking…"));
+            InvalidateRect(GetDlgItem(hwnd, IDC_DIALOG_STATUS), nullptr, TRUE);
             enableUpdateLink(hwnd, false);
             SetTimer(hwnd, 1, 100, nullptr);
         }
@@ -232,17 +300,31 @@ INT_PTR CALLBACK aboutProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
         UpdateResult result;
         try { result = d->actions->result.get(); } catch (...) {}
         std::wstring status;
+        d->customStatusColor = true;
         switch (result.state) {
-        case UpdateState::current: status = d->tr(L"已是最新版", L"You have the latest version"); break;
-        case UpdateState::ahead: status = d->tr(L"本地版本高于最新正式版 ", L"Local version is newer than ") + result.tag; break;
+        case UpdateState::current:
+            status = d->tr(L"已是最新版", L"You have the latest version");
+            d->statusColor = RGB(16, 124, 65);
+            break;
+        case UpdateState::ahead:
+            status = d->tr(L"本地版本高于最新正式版 ", L"Local version is newer than ") + result.tag;
+            d->statusColor = RGB(0, 95, 184);
+            break;
         case UpdateState::newer:
             status = d->tr(L"发现新版 ", L"New version ") + result.tag;
-            if (!d->actions->open(hwnd, std::wstring(repositoryUrl) + L"/releases/tag/" + result.tag))
+            d->statusColor = RGB(16, 124, 65);
+            if (!d->actions->open(hwnd, std::wstring(repositoryUrl) + L"/releases/tag/" + result.tag)) {
                 status += d->tr(L"，无法打开浏览器", L", browser could not open");
+                d->statusColor = RGB(185, 28, 28);
+            }
             break;
-        default: status = d->tr(L"检查失败，请重试", L"Update check failed. Try again."); break;
+        default:
+            status = d->tr(L"检查失败，请重试", L"Update check failed. Try again.");
+            d->statusColor = RGB(185, 28, 28);
+            break;
         }
         caption(hwnd, IDC_DIALOG_STATUS, status.c_str());
+        InvalidateRect(GetDlgItem(hwnd, IDC_DIALOG_STATUS), nullptr, TRUE);
         return TRUE;
     }
     return FALSE;
