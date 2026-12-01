@@ -1,0 +1,1 @@
+pyuic5 -o Mgui.py GUI_F.ui
