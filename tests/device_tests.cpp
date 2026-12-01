@@ -24,7 +24,7 @@ Bytes sample() {
 void codec() {
     auto frame = sample();
     const auto info = decodeInfo(frame);
-    check(info.verifiedHardware(), "hardware fingerprint");
+    check(info.hardware == Id{0x23,0x45,0,0}, "hardware fingerprint");
     check(info.network.endpoint == Endpoint{0xc0a80016, 6000}, "endpoint fields");
     check(info.network.gateway == 0xc0a80001 && info.network.mask == 0xffffff00, "gateway and mask offsets");
     check(info.boot == 13 && info.divider == 650 && info.range == 2, "ADC and counter");
@@ -193,11 +193,63 @@ Event waitEvent(Session& session, const std::function<bool(const Event&)>& predi
     }
     throw std::runtime_error("expected session event did not arrive");
 }
+void discoveryProgress() {
+    auto ranges = recommendedSubnets(0xc0a80119);
+    check(ranges.size() == 2 && ranges[0].base == 0xc0a80100 && ranges[1].base == 0xc0a80000,
+          "local recommended subnet must be searched first");
+    check(recommendedSubnets(0x0a000001)[0].base == 0xc0a80000, "default recommended order");
+    check(parseIp(L" 192.168.0.022 ") == 0xc0a80016 && parseIp(L"192.168.0.010") == 0xc0a8000a &&
+          !parseIp(L"192..0.1") && !parseIp(L"0xC0.168.0.1") && !parseIp(L"192.168.0.256") &&
+          !parseIp(L"192.168.0.") && !parseIp(L"1.2.3.4.5"), "four decimal octets");
+    check(parseSubnet(L"192.168.001.010/24")->base == 0xc0a80100, "decimal CIDR");
+
+    Mock mock;
+    Session session(false, [] {});
+    auto checkScan = [&](std::vector<Subnet> subnets, unsigned total, bool cancelEarly) {
+        session.startScan({}, mock.endpoint().port, subnets);
+        unsigned previous = 0;
+        bool connected = false, pollDuringScan = false, requestedStop = false;
+        const auto start = Clock::now();
+        while (Clock::now() - start < 40s) {
+            for (const auto& event : session.drain()) {
+                if (event.hit && !connected && !cancelEarly) {
+                    session.submit(Job{Action::connect, event.hit->target});
+                    connected = true;
+                }
+                if (event.info && previous > 24) pollDuringScan = true;
+                if (event.kind != EventKind::progress) continue;
+                const auto& p = event.progress;
+                check(p.checked >= previous && p.checked <= previous + 1 &&
+                      p.total == total, "continuous progress across subnets");
+                previous = p.checked;
+                if (p.finished) {
+                    check(p.stopped == cancelEarly && (cancelEarly ? previous < total : previous == total),
+                          "final or cancelled count");
+                    if (!cancelEarly) {
+                        check(pollDuringScan && p.found == 1, "session polled during ongoing scan");
+                        check(Clock::now() - start >= 20s, "new connections must be rate-limited");
+                    }
+                    return;
+                }
+                if (cancelEarly && !requestedStop && previous >= 3) {
+                    session.stopScan();
+                    requestedStop = true;
+                }
+            }
+            std::this_thread::sleep_for(10ms);
+        }
+        throw std::runtime_error("scan progress deadline");
+    };
+    checkScan({{0x7f000000, 24}, {0x7f000100, 24}}, 508, false);
+    checkScan({{0x7f000000, 24}}, 254, true);
+    waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 2s);
+}
+
 void worker() {
     {
         Mock mock;
         Session session(false, [] {});
-        session.submit(Job{Action::scan, {mock.endpoint(), {}, {mock.endpoint().ip, 32}}});
+        session.startScan({}, mock.endpoint().port, {{mock.endpoint().ip, 32}});
         waitEvent(session, [&](const Event& event) {
             return event.hit && event.hit->target.endpoint == mock.endpoint();
         }, 2s);
@@ -242,7 +294,7 @@ void hardware() {
     Connection client;
     client.open(original, {}, {});
     const auto initial = client.info({});
-    check(initial.verifiedHardware() && initial.network.endpoint == original && client.echo({}), "hardware baseline");
+    check(initial.hardware == Id{0x23,0x45,0,0} && initial.network.endpoint == original && client.echo({}), "hardware baseline");
     auto baseline = initial;
     restartAndRead(client, original, baseline);
     check(same(initial, baseline) && initial.boot != baseline.boot && initial.network == baseline.network,
@@ -343,7 +395,7 @@ void crossHardware() {
     Connection client;
     client.open(original, adapter->binding, {});
     const auto before = client.info({});
-    check(before.verifiedHardware() && before.network.endpoint == original, "cross-subnet baseline");
+    check(before.hardware == Id{0x23,0x45,0,0} && before.network.endpoint == original, "cross-subnet baseline");
     client.close();
     TemporaryAddress lease;
     const auto binding = lease.acquire(*adapter, factory, moved.ip, {});
@@ -403,7 +455,7 @@ void crossHardware() {
         {
             Session session(true, [] {});
             const Subnet range{moved.ip & prefixMask(28), 28};
-            session.submit(Job{Action::scan, {{range.first(), moved.port}, *adapter, range}});
+            session.startScan(*adapter, moved.port, {range});
             waitEvent(session, [&](const Event& e) { return e.hit && e.hit->target.endpoint == moved; }, 15s);
         }
         const auto reacquired = lease.acquire(*adapter, factory, moved.ip, {});
@@ -431,6 +483,7 @@ int main(int argc, char** argv) {
             codec();
             transport();
             worker();
+            discoveryProgress();
             std::cout << "Codec, loopback transport, cancellation, polling and restart passed\n";
         }
     } catch (const Failure& failure) {

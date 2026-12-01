@@ -37,7 +37,6 @@ struct Info {
     Network network;
     std::uint8_t range{};
     std::uint16_t boot{}, divider{};
-    bool verifiedHardware() const;
 };
 struct Binding {
     NET_IFINDEX index{};
@@ -47,6 +46,8 @@ struct Adapter {
     Binding binding;
     std::wstring name;
     unsigned prefix{};
+    bool physical{}, hasGateway{};
+    std::wstring key;
 };
 struct Subnet {
     Ip base{};
