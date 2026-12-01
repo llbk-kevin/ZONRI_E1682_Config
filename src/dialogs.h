@@ -1,4 +1,5 @@
 #pragma once
+#define IDI_E1682 1
 #define IDD_SCAN 600
 #define IDD_RESTORE 601
 #define IDD_ABOUT 602
@@ -11,6 +12,9 @@
 #define IDC_FIRST_FIELD 620
 #define IDC_MAC_TARGET 630
 #define IDC_VERSION 631
-#define IDC_REPOSITORY 632
-#define IDC_UPDATE 633
+#define IDC_ABOUT_LINKS 632
+#define IDC_ABOUT_NAME 633
 #define IDC_RANGE_TARGET 634
+#define IDC_SELECT_ALL 635
+#define IDC_ABOUT_ICON 636
+#define IDC_ABOUT_FOOTER 637

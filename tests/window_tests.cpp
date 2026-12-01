@@ -1,8 +1,12 @@
 #include "window.hpp"
-#include "dialogs.h"
+#include "appearance.hpp"
 #include <commctrl.h>
+#include <algorithm>
 #include <atomic>
 #include <iostream>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 
 using namespace e1682;
@@ -43,50 +47,217 @@ std::wstring text(HWND w, int id) {
 }
 RECT bounds(HWND w) { RECT r{}; GetWindowRect(w,&r); return r; }
 void command(HWND w, int id) { PostMessageW(w, WM_COMMAND, id, 0); }
+void checkIcons(HWND w) {
+    for (auto type : {ICON_SMALL, ICON_BIG}) {
+        const int size = GetSystemMetricsForDpi(type == ICON_SMALL ? SM_CXSMICON : SM_CXICON, GetDpiForWindow(w));
+        auto actual = reinterpret_cast<HICON>(SendMessageW(w, WM_GETICON, type, 0));
+        check(actual && actual == appIcon(size), "window is not using the application icon");
+    }
+}
+void resources() {
+    auto module = GetModuleHandleW(nullptr);
+    auto group = FindResourceW(module, MAKEINTRESOURCEW(IDI_E1682), RT_GROUP_ICON);
+    check(group && SizeofResource(module, group) == 6 + 9 * 14, "nine-size icon group");
+    auto bytes = static_cast<const BYTE*>(LockResource(LoadResource(module, group)));
+    constexpr int sizes[]{16,20,24,32,40,48,64,128,256};
+    for (int i = 0; i < 9; ++i) {
+        const auto entry = bytes + 6 + i * 14;
+        check((entry[0] ? entry[0] : 256) == sizes[i] && entry[0] == entry[1], "embedded icon dimensions");
+        check(FindResourceW(module, MAKEINTRESOURCEW(MAKEWORD(entry[12],entry[13])), RT_ICON), "missing icon image");
+    }
+}
+void activateLink(HWND dlg, int index) {
+    auto links = GetDlgItem(dlg, IDC_ABOUT_LINKS);
+    SendMessageW(dlg, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(links), TRUE);
+    LITEM item{};
+    item.mask = LIF_ITEMINDEX | LIF_STATE;
+    item.iLink = index;
+    item.stateMask = item.state = LIS_FOCUSED;
+    check(SendMessageW(links, LM_SETITEM, 0, reinterpret_cast<LPARAM>(&item)), "focus link");
+    PostMessageW(links, WM_KEYDOWN, VK_RETURN, 1);
+    PostMessageW(links, WM_KEYUP, VK_RETURN, 0xc0000001);
+}
+void checkCentered(HWND owner, HWND dlg) {
+    const auto a = bounds(owner), b = bounds(dlg);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &info);
+    const auto area = info.rcWork;
+    const auto x = std::clamp((a.left + a.right - (b.right - b.left)) / 2, area.left, area.right - (b.right - b.left));
+    const auto y = std::clamp((a.top + a.bottom - (b.bottom - b.top)) / 2, area.top, area.bottom - (b.bottom - b.top));
+    check(std::abs(b.left - x) <= 1 && std::abs(b.top - y) <= 1, "owner center or work area clamp");
+}
+const wchar_t* screenshots = _wgetenv(L"E1682_SCREENSHOTS");
+using Edges = std::array<DWORD, 18>;
+Edges saveWindow(HWND w, const std::wstring& name, bool checkFilters = false) {
+    Edges edges{};
+    if (!screenshots || !*screenshots) return edges;
+    auto r=bounds(w);
+    const int width=r.right-r.left, height=r.bottom-r.top;
+    HDC dc=CreateCompatibleDC(nullptr);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth=width;
+    info.bmiHeader.biHeight=-height;
+    info.bmiHeader.biPlanes=1;
+    info.bmiHeader.biBitCount=32;
+    void* pixels{};
+    auto bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
+    check(dc && bitmap,"create screenshot surface");
+    auto old=SelectObject(dc,bitmap);
+    auto printed=PrintWindow(w,dc,2);
+    GdiFlush();
+    std::filesystem::path dir(screenshots);
+    std::filesystem::create_directories(dir);
+    std::ofstream out(dir/(name+L".bmp"),std::ios::binary);
+    BITMAPFILEHEADER head{};
+    head.bfType=0x4d42;
+    head.bfOffBits=sizeof(head)+sizeof(info.bmiHeader);
+    head.bfSize=head.bfOffBits+4*width*height;
+    out.write(reinterpret_cast<const char*>(&head),sizeof(head));
+    out.write(reinterpret_cast<const char*>(&info.bmiHeader),sizeof(info.bmiHeader));
+    out.write(static_cast<const char*>(pixels),4*width*height);
+    if (checkFilters) {
+        unsigned n=0;
+        for (int id : {100,101}) {
+            const auto filter=bounds(GetDlgItem(w,id));
+            for (int part : {1,3,5}) {
+                int x=filter.left-r.left+(filter.right-filter.left)*part/6;
+                int y=filter.top-r.top;
+                auto at=[&](int row){return static_cast<DWORD*>(pixels)[row*width+x]&0xffffff;};
+                edges[n++]=at(y-2);
+                edges[n++]=at(y);
+                edges[n++]=at(y+1);
+            }
+        }
+    }
+    SelectObject(dc,old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    check(printed && out.good(),"save window screenshot");
+    return edges;
+}
+void checkUncovered(HWND w, const std::wstring& suffix) {
+    const auto first=saveWindow(w,L"main-"+suffix,true);
+    for (unsigned i=0;i<first.size();i+=3)
+        check(first[i]!=first[i+1],"missing filter top border before pointer input");
+    auto a=bounds(GetDlgItem(w,100)), b=bounds(GetDlgItem(w,101));
+    HWND cover=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"",WS_POPUP,
+                               a.left-2,a.top-2,b.right-a.left+4,b.bottom-a.top+4,w,nullptr,GetModuleHandleW(nullptr),nullptr);
+    check(cover!=nullptr,"create cover window");
+    ShowWindow(cover,SW_SHOWNOACTIVATE);
+    UpdateWindow(cover);
+    DestroyWindow(cover);
+    RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE);
+    check(saveWindow(w,L"uncovered-"+suffix,true)==first,"filter top border changed after occlusion");
+}
+void scaleDialog(HWND dialog, int dpi) {
+    const auto initial=GetDpiForWindow(dialog);
+    if (initial==static_cast<UINT>(dpi)) {
+        std::this_thread::sleep_for(180ms);
+        return;
+    }
+    const auto original=bounds(dialog);
+    SIZE size{original.right-original.left,original.bottom-original.top};
+    if (!SendMessageW(dialog,WM_GETDPISCALEDSIZE,dpi,reinterpret_cast<LPARAM>(&size))) {
+        size.cx=MulDiv(size.cx,dpi,initial);
+        size.cy=MulDiv(size.cy,dpi,initial);
+    }
+    RECT rect{original.left,original.top,original.left+size.cx,original.top+size.cy};
+    SendMessageW(dialog,WM_DPICHANGED,MAKELONG(dpi,dpi),reinterpret_cast<LPARAM>(&rect));
+    std::this_thread::sleep_for(180ms);
+    RedrawWindow(dialog,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE|RDW_ERASE);
+}
+void checkLayout(HWND w, HWND list, int dpi) {
+    auto r = [&](int id) { return bounds(GetDlgItem(w, id)); };
+    const int gap = MulDiv(4, dpi, 96);
+    check(r(100).top - r(202).bottom >= gap && r(101).top - r(203).bottom >= gap &&
+          r(103).top - r(205).bottom >= gap, "label covers top of input");
+    check(r(103).right == r(106).right && !(GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE), "search port placement");
+    check(r(103).left-r(101).right <= MulDiv(13,dpi,96), "phantom custom subnet gap");
+    auto first = r(116);
+    for (int field=117;field<=120;++field) {
+        auto row = r(field);
+        check(row.left==first.left && row.right==first.right && row.top>r(field-1).top, "network field grid");
+    }
+    check(r(122).left==first.left && r(122).right==first.right, "network apply alignment");
+    check(r(107).top==r(108).top && std::abs((r(108).right-r(107).left) -
+          (first.right-r(208).left))<=2, "unequal connection and settings columns");
+    check(r(125).right < r(126).left && r(126).right==r(108).right && r(128).right==first.right &&
+          r(126).top==r(128).top && r(127).right<r(128).left, "sampling grid");
+    auto box = GetDlgItem(w,101);
+    SendMessageW(box, CB_SETCURSEL, 2, 0);
+    SendMessageW(w, WM_COMMAND, MAKEWPARAM(101,CBN_SELCHANGE), reinterpret_cast<LPARAM>(box));
+    check((GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE) && r(101).right<r(102).left &&
+          r(102).right<r(103).left && r(204).bottom+gap<=r(102).top, "custom subnet row");
+    SendMessageW(box, CB_SETCURSEL, 0, 0);
+    SendMessageW(w, WM_COMMAND, MAKEWPARAM(101,CBN_SELCHANGE), reinterpret_cast<LPARAM>(box));
+    check(!(GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE), "custom field not hidden");
+    wait([&] {
+        RECT c{}; GetClientRect(list,&c);
+        int total=0;
+        for (int i=0;i<4;++i) total+=ListView_GetColumnWidth(list,i);
+        return total<=c.right && total>=c.right-2 && !(GetWindowLongW(list,GWL_STYLE)&WS_HSCROLL);
+    }, "horizontal list scrollbar or unfilled columns");
+    std::cout << "DPI " << dpi << " filter gaps " << r(100).top-r(202).bottom << "/"
+              << r(101).top-r(203).bottom << " px, column widths " << r(108).right-r(107).left
+              << "/" << first.right-r(208).left << " px\n";
+}
 void exercise(HWND w) {
-    check(text(w,109) == L"连接" && GetMenuItemCount(GetMenu(w)) == 3, "Chinese startup and native menu");
-    command(w,501);
-    wait([&]{ return text(w,109)==L"Connect"; }, "language switch");
+    check(text(w,109)==L"连接" && GetMenuItemCount(GetMenu(w))==3, "Chinese startup and native menu");
+    checkIcons(w);
     HWND list = GetDlgItem(w,106);
-    for (int i = 0; i < 18; ++i) {
+    for (int i = 0; i < 22; ++i) {
         LVITEMW row{}; row.mask = LVIF_TEXT; row.iItem = i; row.pszText = const_cast<wchar_t*>(L"test");
         ListView_InsertItem(list,&row);
     }
     for (int dpi : {96,120,144}) {
-        RECT r{5,5,5+MulDiv(925,dpi,96),5+MulDiv(690,dpi,96)};
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        const int top=cursor.y>=15 && cursor.y<220 ? 230 : 15;
+        RECT r{15,top,15+MulDiv(925,dpi,96),top+MulDiv(655,dpi,96)};
         SendMessageW(w, WM_DPICHANGED, MAKELONG(dpi,dpi), reinterpret_cast<LPARAM>(&r));
-        wait([&] {
-            RECT c{}; GetClientRect(list,&c);
-            int total = 0;
-            for (int i=0;i<4;++i) total += ListView_GetColumnWidth(list,i);
-            return total <= c.right && total >= c.right-2 && !(GetWindowLongW(list,GWL_STYLE)&WS_HSCROLL);
-        }, "horizontal list scrollbar or unfilled columns");
-        auto first=bounds(GetDlgItem(w,116));
-        for (int field=117;field<=120;++field) {
-            auto row=bounds(GetDlgItem(w,field));
-            check(row.left==first.left && row.right==first.right && row.top>first.top, "network field grid");
+        for (int language : {500,501}) {
+            SendMessageW(w,WM_COMMAND,language,0);
+            checkLayout(w,list,dpi);
+            if (screenshots) {
+                const auto suffix = std::to_wstring(dpi) + (language==500 ? L"-zh" : L"-en");
+                RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE);
+                checkUncovered(w,suffix);
+                command(w,503);
+                HWND about{};
+                wait([&]{return (about=find(L"#32770",IDC_ABOUT_LINKS)) && !text(about,IDC_VERSION).empty();},"About DPI");
+                scaleDialog(about,dpi);
+                RECT client{}, links=bounds(GetDlgItem(about,IDC_ABOUT_LINKS));
+                GetClientRect(about,&client);
+                MapWindowPoints(about,nullptr,reinterpret_cast<POINT*>(&client),2);
+                check(std::abs(links.left+links.right-client.left-client.right)<=2,"About links off center");
+                saveWindow(about,L"about-"+suffix);
+                command(about,IDOK);
+                wait([&]{return !IsWindow(about);},"close scaled About");
+            }
+            check((GetWindowLongW(list,GWL_STYLE)&WS_VSCROLL)!=0,"vertical overflow not exercised");
+            check(GetWindowLongW(GetDlgItem(w,115),GWL_STYLE)&WS_VISIBLE, "device details hidden");
+            auto details = text(w,115);
+            check(std::count(details.begin(),details.end(),L'—')==5,"offline identity placeholders");
         }
-        check(bounds(GetDlgItem(w,125)).left==first.left &&
-              bounds(GetDlgItem(w,127)).left==bounds(GetDlgItem(w,107)).left,"sampling grid");
-        check((GetWindowLongW(list,GWL_STYLE)&WS_VSCROLL)!=0, "vertical overflow not exercised");
     }
-    check(!(GetWindowLongW(GetDlgItem(w,115),GWL_STYLE)&WS_VISIBLE), "advanced details start closed");
-    command(w,135);
-    wait([&]{return GetWindowLongW(GetDlgItem(w,115),GWL_STYLE)&WS_VISIBLE;},"expand advanced details");
     check(!(GetWindowLongW(GetDlgItem(w,130),GWL_STYLE)&WS_VISIBLE) &&
            (GetWindowLongW(GetDlgItem(w,136),GWL_STYLE)&WS_VISIBLE), "idle progress has no active animation");
     check(lookups==0 && opens==0,"startup triggered network or browser");
     command(w,503);
     HWND dialog{};
-    wait([&]{return (dialog=find(L"#32770",IDC_UPDATE))!=nullptr;},"about dialog");
+    wait([&]{return (dialog=find(L"#32770",IDC_ABOUT_LINKS))!=nullptr && !text(dialog,IDC_VERSION).empty();},"about dialog");
+    checkCentered(w, dialog);
+    checkIcons(dialog);
     std::this_thread::sleep_for(170ms);
     check(lookups==0 && opens==0,"opening About triggered network or browser");
     unsigned attempts=0;
     for (auto state:{UpdateState::current,UpdateState::ahead,UpdateState::failed,UpdateState::newer}) {
         response=state;
         const unsigned expected=++attempts;
-        command(dialog,IDC_UPDATE);
-        wait([&]{return lookups==expected && IsWindowEnabled(GetDlgItem(dialog,IDC_UPDATE));},"explicit update check");
+        activateLink(dialog,1);
+        wait([&]{return lookups==expected && text(dialog,IDC_DIALOG_STATUS)!=L"Checking…";},"explicit keyboard update check");
         const auto status=text(dialog,IDC_DIALOG_STATUS);
         if (state==UpdateState::current) check(status.find(L"latest version")!=status.npos,"current status");
         if (state==UpdateState::ahead) check(status.find(L"newer than")!=status.npos,"local version ahead");
@@ -94,9 +265,62 @@ void exercise(HWND w) {
         check(opens==(state==UpdateState::newer ? 1u:0u), "release browser trigger");
     }
     { std::scoped_lock lock(urlMutex); check(openedUrl==std::wstring(repositoryUrl)+L"/releases/tag/v0.4.0","exact release URL"); }
+    activateLink(dialog,0);
+    wait([&]{return opens==2;},"keyboard repository link");
+    { std::scoped_lock lock(urlMutex); check(openedUrl==repositoryUrl,"repository URL"); }
     command(dialog,IDOK);
     wait([&]{return !IsWindow(dialog);},"close About");
 }
+void exerciseRestore(HWND owner, bool english, bool apply, int dpi = 0) {
+    std::atomic<bool> passed{};
+    std::jthread tester([&]{
+        HWND dlg{};
+        try {
+            wait([&]{ return (dlg=find(L"#32770",IDC_SELECT_ALL)) && !text(dlg,IDC_SELECT_ALL).empty(); },"restore startup");
+            checkIcons(dlg);
+            checkCentered(owner,dlg);
+            if (dpi) {
+                scaleDialog(dlg,dpi);
+                saveWindow(dlg,L"restore-"+std::to_wstring(dpi)+(english ? L"-en":L"-zh"));
+            }
+            auto selected=[&]{
+                unsigned bits=0;
+                for (int i=0;i<7;++i) if (IsDlgButtonChecked(dlg,IDC_FIRST_FIELD+i)==BST_CHECKED) bits |= 1u<<i;
+                return bits;
+            };
+            check(selected()==0 && !IsWindowEnabled(GetDlgItem(dlg,IDOK)), "restore initial selection");
+            long pitch = 0;
+            constexpr int targets[]{640,641,642,643,IDC_MAC_TARGET,IDC_RANGE_TARGET,646};
+            for(int i=0;i<7;++i){
+                auto c=bounds(GetDlgItem(dlg,IDC_FIRST_FIELD+i)), v=bounds(GetDlgItem(dlg,targets[i]));
+                if (std::abs(c.top-v.top)>1 || std::abs(c.bottom-v.bottom)>1 || v.left<=c.right) {
+                    std::cerr<<"row "<<i<<" dpi "<<dpi<<" checkbox "<<c.left<<","<<c.top<<","<<c.right<<","<<c.bottom
+                             <<" target "<<v.left<<","<<v.top<<","<<v.right<<","<<v.bottom<<'\n';
+                    check(false,"restore columns");
+                }
+                if(i){
+                    long delta=c.top-bounds(GetDlgItem(dlg,IDC_FIRST_FIELD+i-1)).top;
+                    if(i>1) check(std::abs(delta-pitch)<=1,"restore row spacing");
+                    pitch=delta;
+                }
+            }
+            auto click=[&](int id){SendDlgItemMessageW(dlg,id,BM_CLICK,0,0);};
+            click(IDC_FIRST_FIELD+4);
+            check(selected()==16 && IsWindowEnabled(GetDlgItem(dlg,IDOK)),"single restore");
+            click(IDC_SELECT_ALL);
+            check(selected()==127 && text(dlg,IDC_SELECT_ALL)==(english?L"Clear all":L"取消全选"),"partial to all");
+            click(IDC_SELECT_ALL);
+            check(selected()==0 && !IsWindowEnabled(GetDlgItem(dlg,IDOK)),"all to none");
+            click(IDC_SELECT_ALL);
+            passed=true;
+        } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';}
+        if(dlg) command(dlg,passed && apply?IDOK:IDCANCEL);
+    });
+    const auto result=restoreDialog(owner,english);
+    tester.join();
+    check(passed && result==(apply?127:0),"restore result or cancellation");
+}
+
 }
 int main() {
     Winsock winsock;
@@ -121,8 +345,38 @@ int main() {
         if (auto dialog=find(L"#32770")) command(dialog,IDCANCEL);
         if (w) PostMessageW(w,WM_CLOSE,0,0);
     });
-    const auto result=runWindow(GetModuleHandleW(nullptr),SW_HIDE,false,nullptr,actions);
+    const auto result=runWindow(GetModuleHandleW(nullptr),screenshots ? SW_SHOWNOACTIVATE : SW_HIDE,false,nullptr,actions);
     tester.join();
-    if (passed) std::cout<<"DPI 96/120/144, field alignment, native menus, idle progress and manual update transitions passed\n";
+    if (passed) try {
+        resources();
+        HWND owner=CreateWindowExW(0,L"STATIC",L"",WS_OVERLAPPEDWINDOW,100,100,760,500,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        check(owner!=nullptr,"restore fixture window");
+        exerciseRestore(owner,false,false);
+        MONITORINFO info{};
+        info.cbSize=sizeof(info);
+        GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&info);
+        SetWindowPos(owner,nullptr,info.rcWork.right-50,info.rcWork.bottom-50,300,170,SWP_NOZORDER|SWP_NOACTIVATE);
+        exerciseRestore(owner,true,true);
+        if (screenshots) {
+            // Exercise the owner monitor that Windows chose for each physical display.
+            std::vector<RECT> workAreas;
+            EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR m,HDC,LPRECT,LPARAM arg)->BOOL {
+                MONITORINFO monitor{};
+                monitor.cbSize=sizeof(monitor);
+                if (GetMonitorInfoW(m,&monitor))
+                    reinterpret_cast<std::vector<RECT>*>(arg)->push_back(monitor.rcWork);
+                return TRUE;
+            },reinterpret_cast<LPARAM>(&workAreas));
+            for(const auto& work:workAreas) {
+                SetWindowPos(owner,nullptr,work.left-70,work.top+40,340,180,SWP_NOZORDER|SWP_NOACTIVATE);
+                exerciseRestore(owner,false,false);
+            }
+            SetWindowPos(owner,nullptr,info.rcWork.left+100,info.rcWork.top+90,800,550,SWP_NOZORDER|SWP_NOACTIVATE);
+            for (auto dpi : {96,120,144})
+                for (auto en : {false,true}) exerciseRestore(owner,en,false,dpi);
+        }
+        DestroyWindow(owner);
+        std::cout<<"Six localized layouts, nine icon images, centered dialogs, seven-field selection and manual update transitions passed\n";
+    } catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     return passed ? result : 1;
 }

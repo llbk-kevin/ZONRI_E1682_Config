@@ -1,9 +1,15 @@
 #include "dialogs.hpp"
-#include "dialogs.h"
+#include "appearance.hpp"
+#include <commctrl.h>
+#include <algorithm>
 #include "version.h"
 #include <shellapi.h>
 #include <array>
 #include <cwchar>
+
+#ifndef LM_GETIDEALSIZE
+#define LM_GETIDEALSIZE LM_GETIDEALHEIGHT
+#endif
 
 namespace e1682 {
 namespace {
@@ -13,11 +19,34 @@ struct Dialog {
     Fields fields{};
     AboutActions* actions{};
     bool waiting{};
+    HFONT nameFont{};
+    UINT dpi{96};
     const wchar_t* tr(const wchar_t* zh, const wchar_t* english) const { return en ? english : zh; }
 };
-Dialog* context(HWND hwnd, UINT msg, LPARAM param) {
+void centerOnOwner(HWND hwnd) {
+    const auto owner = GetWindow(hwnd, GW_OWNER);
+    RECT parent{}, dialog{};
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (!GetWindowRect(owner, &parent) || !GetWindowRect(hwnd, &dialog) ||
+        !GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+    auto center = [](LONG first, LONG last, LONG size, LONG workStart, LONG workEnd) {
+        return std::clamp(first + (last - first - size) / 2, workStart, std::max(workStart, workEnd - size));
+    };
+    const auto& work = monitor.rcWork;
+    SetWindowPos(hwnd, nullptr, center(parent.left, parent.right, dialog.right - dialog.left, work.left, work.right),
+                 center(parent.top, parent.bottom, dialog.bottom - dialog.top, work.top, work.bottom),
+                 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+Dialog* context(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
     if (msg == WM_INITDIALOG) SetWindowLongPtrW(hwnd, DWLP_USER, param);
-    return reinterpret_cast<Dialog*>(GetWindowLongPtrW(hwnd, DWLP_USER));
+    auto d = reinterpret_cast<Dialog*>(GetWindowLongPtrW(hwnd, DWLP_USER));
+    if (d && (msg == WM_INITDIALOG || msg == WM_DPICHANGED)) {
+        if (msg == WM_INITDIALOG) centerOnOwner(hwnd);
+        d->dpi = msg == WM_INITDIALOG ? GetDpiForWindow(hwnd) : HIWORD(w);
+        setWindowIcons(hwnd, d->dpi);
+    }
+    return d;
 }
 void caption(HWND hwnd, int id, const wchar_t* text) { SetDlgItemTextW(hwnd, id, text); }
 void fillScan(HWND hwnd, const ScanSettings& settings) {
@@ -25,7 +54,7 @@ void fillScan(HWND hwnd, const ScanSettings& settings) {
     SetDlgItemInt(hwnd, IDC_INTERVAL, settings.intervalMs, FALSE);
 }
 INT_PTR CALLBACK scanProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
-    const auto d = context(hwnd, msg, param);
+    const auto d = context(hwnd, msg, w, param);
     if (!d) return FALSE;
     if (msg == WM_INITDIALOG) {
         SetWindowTextW(hwnd, d->tr(L"搜索参数", L"Search settings"));
@@ -57,8 +86,16 @@ INT_PTR CALLBACK scanProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
     }
     return FALSE;
 }
+void restoreSelection(HWND hwnd, Dialog& d) {
+    d.fields = 0;
+    for (int i = 0; i < 7; ++i)
+        if (IsDlgButtonChecked(hwnd, IDC_FIRST_FIELD + i) == BST_CHECKED) d.fields |= 1u << i;
+    const auto label = d.fields == 0x7f ? d.tr(L"取消全选", L"Clear all") : d.tr(L"全选", L"Select all");
+    caption(hwnd, IDC_SELECT_ALL, label);
+    EnableWindow(GetDlgItem(hwnd, IDOK), d.fields != 0);
+}
 INT_PTR CALLBACK restoreProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
-    const auto d = context(hwnd, msg, param);
+    const auto d = context(hwnd, msg, w, param);
     if (!d) return FALSE;
     if (msg == WM_INITDIALOG) {
         SetWindowTextW(hwnd, d->tr(L"恢复默认设置", L"Restore default settings"));
@@ -72,15 +109,18 @@ INT_PTR CALLBACK restoreProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
         caption(hwnd, IDC_MAC_TARGET, d->tr(L"设备预存 MAC", L"Device's stored MAC"));
         caption(hwnd, IDOK, d->tr(L"恢复所选", L"Restore selected"));
         caption(hwnd, IDCANCEL, d->tr(L"取消", L"Cancel"));
-        EnableWindow(GetDlgItem(hwnd, IDOK), FALSE);
+        restoreSelection(hwnd, *d);
         return TRUE;
     }
     if (msg == WM_COMMAND) {
-        if (LOWORD(w) >= IDC_FIRST_FIELD && LOWORD(w) < IDC_FIRST_FIELD+7 && HIWORD(w) == BN_CLICKED) {
-            d->fields = 0;
-            for (int i = 0; i < 7; ++i)
-                if (IsDlgButtonChecked(hwnd, IDC_FIRST_FIELD+i) == BST_CHECKED) d->fields |= 1u << i;
-            EnableWindow(GetDlgItem(hwnd, IDOK), d->fields != 0);
+        if (LOWORD(w) == IDC_SELECT_ALL && HIWORD(w) == BN_CLICKED) {
+            const UINT state = d->fields == 0x7f ? BST_UNCHECKED : BST_CHECKED;
+            for (int i = 0; i < 7; ++i) CheckDlgButton(hwnd, IDC_FIRST_FIELD + i, state);
+            restoreSelection(hwnd, *d);
+            return TRUE;
+        }
+        if (LOWORD(w) >= IDC_FIRST_FIELD && LOWORD(w) < IDC_FIRST_FIELD + 7 && HIWORD(w) == BN_CLICKED) {
+            restoreSelection(hwnd, *d);
             return TRUE;
         }
         if ((LOWORD(w) == IDOK && d->fields) || LOWORD(w) == IDCANCEL) {
@@ -90,38 +130,105 @@ INT_PTR CALLBACK restoreProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
     }
     return FALSE;
 }
+void aboutLayout(HWND hwnd, Dialog& d) {
+    const auto dpi = d.dpi;
+    HWND name = GetDlgItem(hwnd, IDC_ABOUT_NAME), links = GetDlgItem(hwnd, IDC_ABOUT_LINKS);
+    LOGFONTW font{};
+    GetObjectW(reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0)), sizeof(font), &font);
+    font.lfHeight = -MulDiv(16, dpi, 72);
+    font.lfWeight = FW_SEMIBOLD;
+    const auto old = d.nameFont;
+    d.nameFont = CreateFontIndirectW(&font);
+    SendMessageW(name, WM_SETFONT, reinterpret_cast<WPARAM>(d.nameFont), TRUE);
+    DeleteObject(old);
+
+    RECT client{}, row{};
+    GetClientRect(hwnd, &client);
+    GetWindowRect(links, &row);
+    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&row), 2);
+    SIZE ideal{};
+    SendMessageW(links, LM_GETIDEALSIZE, client.right, reinterpret_cast<LPARAM>(&ideal));
+    if (ideal.cx > 0)
+        SetWindowPos(links, nullptr, (client.right - ideal.cx) / 2, row.top, ideal.cx,
+                     std::max(ideal.cy, row.bottom - row.top), SWP_NOZORDER | SWP_NOACTIVATE);
+}
+void enableUpdateLink(HWND hwnd, bool enabled) {
+    LITEM item{};
+    item.mask = LIF_ITEMINDEX | LIF_STATE;
+    item.iLink = 1;
+    item.stateMask = LIS_ENABLED;
+    item.state = enabled ? LIS_ENABLED : 0;
+    SendDlgItemMessageW(hwnd, IDC_ABOUT_LINKS, LM_SETITEM, 0, reinterpret_cast<LPARAM>(&item));
+}
 INT_PTR CALLBACK aboutProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
-    const auto d = context(hwnd, msg, param);
+    const auto d = context(hwnd, msg, w, param);
     if (!d) return FALSE;
+    constexpr UINT refreshLayout = WM_APP + 10;
     if (msg == WM_INITDIALOG) {
-        SetWindowTextW(hwnd, d->tr(L"关于", L"About"));
-        caption(hwnd, IDC_VERSION, d->tr(L"E1682 配置工具  v" E1682_VERSION_W, L"E1682 Configuration  v" E1682_VERSION_W));
-        caption(hwnd, IDC_REPOSITORY, d->tr(L"GitHub 仓库", L"GitHub repository"));
-        caption(hwnd, IDC_UPDATE, d->tr(L"检查更新", L"Check for updates"));
-        caption(hwnd, IDOK, d->tr(L"关闭", L"Close"));
+        SetWindowTextW(hwnd, d->tr(L"关于 E1682 配置工具", L"About E1682 Configuration"));
+        caption(hwnd, IDC_ABOUT_NAME, d->tr(L"E1682 配置工具", L"E1682 Configuration"));
+        caption(hwnd, IDC_VERSION, d->tr(L"版本 " E1682_VERSION_W, L"Version " E1682_VERSION_W));
+        caption(hwnd, IDC_ABOUT_LINKS, d->tr(L"<a>GitHub 仓库</a>   ·   <a>检查更新</a>",
+                                             L"<a>GitHub repository</a>   ·   <a>Check for updates</a>"));
+        caption(hwnd, IDOK, d->tr(L"确定", L"OK"));
+        aboutLayout(hwnd, *d);
+        SetFocus(GetDlgItem(hwnd, IDOK));
+        return FALSE;
+    }
+    if (msg == WM_DPICHANGED) PostMessageW(hwnd, refreshLayout, 0, 0);
+    if (msg == refreshLayout) { aboutLayout(hwnd, *d); return TRUE; }
+    if (msg == WM_CTLCOLORDLG) return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_WINDOW));
+    if (msg == WM_CTLCOLORSTATIC) {
+        auto dc = reinterpret_cast<HDC>(w);
+        SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+        return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_WINDOW));
+    }
+    if (msg == WM_ERASEBKGND) {
+        RECT rect{}, footer{};
+        GetClientRect(hwnd, &rect);
+        GetWindowRect(GetDlgItem(hwnd, IDC_ABOUT_FOOTER), &footer);
+        MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&footer), 2);
+        auto dc = reinterpret_cast<HDC>(w);
+        FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
+        rect.top = footer.top;
+        FillRect(dc, &rect, GetSysColorBrush(COLOR_BTNFACE));
         return TRUE;
     }
-    if (msg == WM_COMMAND) {
-        switch (LOWORD(w)) {
-        case IDC_REPOSITORY:
-            if (!d->actions->open(hwnd, repositoryUrl)) caption(hwnd, IDC_DIALOG_STATUS, d->tr(L"无法打开浏览器", L"Could not open browser"));
-            return TRUE;
-        case IDC_UPDATE:
-            if (d->waiting) return TRUE;
+    if (msg == WM_DRAWITEM && w == IDC_ABOUT_ICON) {
+        auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(param);
+        const auto& r = item.rcItem;
+        FillRect(item.hDC, &r, GetSysColorBrush(COLOR_WINDOW));
+        const int size = std::min<int>(MulDiv(78, d->dpi, 96), r.bottom - r.top);
+        DrawIconEx(item.hDC, (r.left + r.right - size) / 2, (r.top + r.bottom - size) / 2,
+                   appIcon(size), size, size, 0, nullptr, DI_NORMAL);
+        return TRUE;
+    }
+    if (msg == WM_NOTIFY) {
+        const auto& link = *reinterpret_cast<NMHDR*>(param);
+        if (link.idFrom != IDC_ABOUT_LINKS || (link.code != NM_CLICK && link.code != NM_RETURN)) return FALSE;
+        if (reinterpret_cast<NMLINK*>(param)->item.iLink == 0) {
+            if (!d->actions->open(hwnd, repositoryUrl))
+                caption(hwnd, IDC_DIALOG_STATUS, d->tr(L"无法打开浏览器", L"Could not open browser"));
+        } else if (!d->waiting) {
             if (!d->actions->result.valid() || d->actions->result.wait_for(0ms) == std::future_status::ready)
                 d->actions->result = std::async(std::launch::async, d->actions->check);
             d->waiting = true;
             caption(hwnd, IDC_DIALOG_STATUS, d->tr(L"正在检查…", L"Checking…"));
-            EnableWindow(GetDlgItem(hwnd, IDC_UPDATE), FALSE);
+            enableUpdateLink(hwnd, false);
             SetTimer(hwnd, 1, 100, nullptr);
-            return TRUE;
-        case IDOK: case IDCANCEL: EndDialog(hwnd, IDOK); return TRUE;
         }
+        return TRUE;
     }
+    if (msg == WM_COMMAND && (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL)) {
+        EndDialog(hwnd, IDOK);
+        return TRUE;
+    }
+    if (msg == WM_DESTROY) { DeleteObject(d->nameFont); d->nameFont = nullptr; }
     if (msg == WM_TIMER && w == 1 && d->waiting && d->actions->result.wait_for(0ms) == std::future_status::ready) {
         KillTimer(hwnd, 1);
         d->waiting = false;
-        EnableWindow(GetDlgItem(hwnd, IDC_UPDATE), TRUE);
+        enableUpdateLink(hwnd, true);
         UpdateResult result;
         try { result = d->actions->result.get(); } catch (...) {}
         std::wstring status;

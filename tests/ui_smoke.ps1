@@ -1,6 +1,7 @@
 param(
     [string]$DeviceIp = '192.168.0.22',
     [string]$AlternateIp,
+    [switch]$VerifyRangeRestore,
     [switch]$RequestElevation,
     [int]$DevicePort = 6000,
     [string]$Exe = (Join-Path $PSScriptRoot '..\dist\E1682Config.exe')
@@ -51,10 +52,9 @@ try {
     if (([E1682Smoke]::GetWindowLong([E1682Smoke]::GetDlgItem($window, 120), -16) -band 0x800) -ne 0) {
         throw 'MAC field must be editable after readback'
     }
-    if ([E1682Smoke]::GetWindowLong([E1682Smoke]::GetDlgItem($window,115),-16) -band 0x10000000) { throw 'Details expanded on startup' }
-    Click 135
-    Wait-Until { ([E1682Smoke]::GetWindowLong([E1682Smoke]::GetDlgItem($window,115),-16) -band 0x10000000) -and (Text 115) -match 'DIV' } 'Advanced divider is missing'
-    Click 135
+    if (!([E1682Smoke]::GetWindowLong([E1682Smoke]::GetDlgItem($window,115),-16) -band 0x10000000) -or (Text 115) -notmatch 'DIV  [0-9]+') {
+        throw 'Live device details are missing'
+    }
     Click 104
     Wait-Until { (Text 131) -match 'Stopped' } 'Scan cancellation did not preserve progress'
     if ((Text 112) -ne 'Connected') { throw 'Scan cancellation disconnected the board' }
@@ -71,9 +71,19 @@ try {
     $dlg = [E1682Smoke]::Dialog($app.Id,620)
     foreach ($id in 620..626) { if ([E1682Smoke]::Send($dlg,$id,0x00f0,0,0)) {throw 'A restore parameter was preselected'} }
     if ([E1682Smoke]::IsWindowEnabled([E1682Smoke]::GetDlgItem($dlg,1))) {throw 'Empty restore was enabled'}
+    [void][E1682Smoke]::Send($dlg,635,0x00f5,0,0)
+    foreach ($id in 620..626) { if (![E1682Smoke]::Send($dlg,$id,0x00f0,0,0)) {throw 'Select all skipped a field'} }
+    [void][E1682Smoke]::Send($dlg,635,0x00f5,0,0)
+    foreach ($id in 620..626) { if ([E1682Smoke]::Send($dlg,$id,0x00f0,0,0)) {throw 'Clear all left a field selected'} }
     [void][E1682Smoke]::Send($dlg,625,0x00f5,0,0)
     if (![E1682Smoke]::IsWindowEnabled([E1682Smoke]::GetDlgItem($dlg,1))) {throw 'Selection did not enable restore'}
-    [E1682Smoke]::Click($dlg,2)
+    if ($VerifyRangeRestore) {
+        if ([E1682Smoke]::Send($window,125,0x0147,0,0) -ne 1) {throw 'Range restore test requires the original 10 V range'}
+        [E1682Smoke]::Click($dlg,1)
+        Wait-Until { (Text 112) -eq 'Selected settings restored' } 'Selected range was not restored'
+    } else {
+        [E1682Smoke]::Click($dlg,2)
+    }
     Wait-Until { [E1682Smoke]::Dialog($app.Id,620) -eq [IntPtr]::Zero } 'Restore dialog did not close'
     if ($AlternateIp) {
         try {
