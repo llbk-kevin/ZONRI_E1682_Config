@@ -1,11 +1,12 @@
 param(
     [int]$Rounds = 5,
     [string]$DeviceIp = '192.168.0.22',
-    [string]$Exe = (Join-Path $PSScriptRoot '..\dist\E1682Config.exe')
+    [string]$Exe
 )
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 . (Join-Path $PSScriptRoot 'win32.ps1')
+$Exe = Resolve-E1682Executable $Exe
 $timer=[Diagnostics.Stopwatch]::new()
 $key='HKCU:\Software\E1682Config'
 $previous=@{}

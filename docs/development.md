@@ -6,12 +6,18 @@
 cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_CXX_COMPILER=clang++.exe -DCMAKE_RC_COMPILER=llvm-windres.exe -DCMAKE_BUILD_TYPE=MinSizeRel
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
-cmake --install build --prefix dist
+cmake --build build --target portable
 ```
 
-发布文件为 `dist/E1682Config.exe`。版本号由 CMake 工程版本统一生成。主程序使用 Win32、Winsock、IP Helper 和 WinHTTP。主窗口在启动用户的进程中运行，授权后由同一 EXE 的后台进程管理临时 IPv4 地址。
+发布文件采用 `dist/E1682Config-v<版本号>.exe`，例如 `E1682Config-v0.3.1.exe`。CMake 工程版本同时生成文件名、Windows 文件版本、“关于”显示和更新检查使用的版本。
+
+`portable` 目标自动构建并安装当前程序，安装成功后清理 `dist/` 根目录中本工具的旧版本 EXE，重复打包只保留当前版本。需要安装到其他目录时，使用 `cmake --install build --prefix <目录>`。该入口同样使用版本化文件名并清理本工具的旧 EXE。
+
+主程序使用 Win32、Winsock、IP Helper 和 WinHTTP。主窗口在启动用户的进程中运行，授权后由同一 EXE 的后台进程管理临时 IPv4 地址。
 
 ## 自动测试
+
+打包测试在构建目录验证两次安装后的文件名、SHA-256 与旧 EXE 清理，并检查其他文件仍然保留。
 
 CTest 的回环模拟板卡覆盖短读、超时、掉线、并发搜索期间连接、跨段计数和按项恢复。模拟传输将不同设备端点映射到回环监听器，用于核验改址后连接的是新端点。窗口测试使用原生消息检查 96、120、144 DPI 布局、列表横纵滚动条、默认语言和进度状态。更新测试记录查询与浏览器调用，覆盖同版、新版、本地领先和网络失败。
 
@@ -24,7 +30,7 @@ try { .\build\window_tests.exe } finally { Remove-Item Env:E1682_SCREENSHOTS }
 
 ## 实机测试
 
-以下脚本使用 Windows PowerShell 5.1 和 Win32 消息。开始前将连接板卡的 WLAN 或以太网设为应用内的首选网卡。默认实机地址为 `192.168.0.22:6000`。
+以下脚本使用 Windows PowerShell 5.1 和 Win32 消息。默认读取 `dist/` 中唯一的 `E1682Config-v<版本号>.exe`，也可用 `-Exe <路径>` 指定其他构建。开始前将连接板卡的 WLAN 或以太网设为应用内的首选网卡。默认实机地址为 `192.168.0.22:6000`。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/ui_smoke.ps1
@@ -72,3 +78,15 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/ui_capture.p
 </details>
 
 现场结果取决于网卡、局域网和超时情况。跨网段申请临时地址的时间单独计入相应搜索。
+
+## 发布
+
+1. 在 CMakeLists.txt 的 `project(... VERSION ...)` 中设置版本，通过 PR 合并经过验收的代码。
+2. 按上方命令构建、测试并运行 `portable` 目标，核对 EXE 文件名、Windows 文件属性和“关于”的版本一致。
+3. 用本机 `gh` 创建对应版本的 Release，并上传 `dist/E1682Config-v<版本号>.exe`。例如版本为 0.3.2 时使用以下命令，发布说明文件按实际改动准备。
+
+```powershell
+gh release create v0.3.2 dist/E1682Config-v0.3.2.exe --verify-tag --title "v0.3.2" --notes-file build/release-notes.md
+```
+
+命令要求对应标签已指向验收提交并推送到远端。版本化附件名从下一次正式发布采用，历史 Release 附件沿用发布时的文件名。README 的下载入口指向最新 Release 页面。

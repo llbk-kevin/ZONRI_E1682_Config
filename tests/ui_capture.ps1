@@ -1,10 +1,11 @@
 param(
     [Parameter(Mandatory=$true)][string]$OutputDirectory,
-    [string]$Exe = (Join-Path $PSScriptRoot '..\dist\E1682Config.exe'),
+    [string]$Exe,
     [string]$DeviceIp
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'win32.ps1')
+$Exe = Resolve-E1682Executable $Exe
 Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;

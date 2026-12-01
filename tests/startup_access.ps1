@@ -1,11 +1,12 @@
 param(
     [ValidateSet('Granted','Declined','Standard')]
     [string]$Expected = 'Standard',
-    [string]$Exe = (Join-Path $PSScriptRoot '..\dist\E1682Config.exe')
+    [string]$Exe
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 . (Join-Path $PSScriptRoot 'win32.ps1')
+$Exe = Resolve-E1682Executable $Exe
 function IPv4-Addresses {
     @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.AddressState -eq 'Preferred' } |
         ForEach-Object { "$($_.InterfaceIndex)/$($_.IPAddress)" } | Sort-Object)
