@@ -1,4 +1,4 @@
-Add-Type -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -73,6 +73,35 @@ public static class E1682Smoke {
     }
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window,out Rect rect);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window,int cmd);
+    [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr window,IntPtr rect,IntPtr region,uint flags);
+    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window,IntPtr dc,uint flags);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll",EntryPoint="SystemParametersInfoW")] static extern bool ReadSetting(uint action,uint size,out int value,uint flags);
+    [StructLayout(LayoutKind.Sequential)] struct Contrast { public uint size, flags; public IntPtr scheme; }
+    [DllImport("user32.dll",EntryPoint="SystemParametersInfoW")] static extern bool ReadContrast(uint action,uint size,ref Contrast value,uint flags);
+    public static bool AnimatedCue() {
+        int animated;
+        var hc=new Contrast(); hc.size=(uint)Marshal.SizeOf(typeof(Contrast));
+        return ReadSetting(0x1042,0,out animated,0) && animated!=0 &&
+               ReadContrast(0x42,hc.size,ref hc,0) && (hc.flags&1)==0;
+    }
+    public static int ButtonEdge(IntPtr window) {
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect w,b;
+            GetWindowRect(window,out w);
+            GetWindowRect(GetDlgItem(window,122),out b);
+            using(var bitmap=new System.Drawing.Bitmap(w.right-w.left,w.bottom-w.top)) {
+                using(var g=System.Drawing.Graphics.FromImage(bitmap)) {
+                    var dc=g.GetHdc();
+                    RedrawWindow(window,IntPtr.Zero,IntPtr.Zero,0x585);
+                    try {if(!PrintWindow(window,dc,2)) return -1;} finally {g.ReleaseHdc(dc);}
+                }
+                return bitmap.GetPixel(b.left-w.left+1,(b.top+b.bottom)/2-w.top).ToArgb() & 0xffffff;
+            }
+        } finally {SetThreadDpiAwarenessContext(old);}
+    }
     public static void Click(IntPtr parent, int id) {
         PostMessage(parent, 0x0111, (IntPtr)id, GetDlgItem(parent, id));
     }

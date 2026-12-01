@@ -32,7 +32,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/scan_benchma
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/startup_access.ps1 -Expected Standard
 ```
 
-`ui_smoke.ps1 -AlternateIp 192.168.0.23` 会实际改变设备地址、重启、核验搜索结果并恢复。选用同一网段的空闲地址。`device_tests.exe --hardware` 会短暂改变板卡量程、采样率和服务端口，结束后恢复并核对上电值与运行值。`device_tests.exe --check-update` 会实际匿名查询 GitHub。
+`ui_smoke.ps1 -AlternateIp 192.168.0.23` 会实际改变设备地址、重启、核验搜索结果并恢复。脚本显示测试窗口，采样“重启生效”的边框颜色，覆盖写入、断开后重新连接和重启完成。手动连接和改址重连后各搜索一次当前 `/24`，核对已连接板卡在结果列表中只出现一次。选用同一网段的空闲地址。`device_tests.exe --hardware` 会短暂改变板卡量程、采样率和服务端口，结束后恢复并核对上电值与运行值。`device_tests.exe --check-update` 会实际匿名查询 GitHub。
 
 在板卡当前量程为 ±10 V 时，可为 `ui_smoke.ps1` 加上 `-VerifyRangeRestore` 验证单项恢复。若板卡当前使用其他地址，通过 `-DeviceIp` 指定原地址，`-AlternateIp` 指定测试期间暂用的空闲地址。
 

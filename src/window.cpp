@@ -21,6 +21,7 @@ enum Control {
     hostLabel, portLabel, firstNetworkLabel, rangeLabel = firstNetworkLabel + 5, rateLabel,
     chinese = 500, english, searchSettings, about, refreshAdapters
 };
+constexpr UINT_PTR restartCueTimer = 1;
 constexpr UINT fitColumns = WM_APP + 2;
 constexpr int baseWidth = 880, baseHeight = 568;
 
@@ -558,6 +559,36 @@ private:
         info.hbrBack = GetSysColorBrush((hc.dwFlags & HCF_HIGHCONTRASTON) ? COLOR_MENU : COLOR_BTNFACE);
         SetMenuInfo(GetMenu(hwnd_), &info);
     }
+    void updateRestartCue(bool settingsChanged = false) {
+        const bool pending = phase_ == Phase::restartPending;
+        if (!settingsChanged && pending == cueVisible_) return;
+        cueVisible_ = pending;
+        cueBright_ = true;
+        KillTimer(hwnd_, restartCueTimer);
+        if (pending && !highContrast()) {
+            BOOL animate = FALSE;
+            if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0) && animate)
+                SetTimer(hwnd_, restartCueTimer, 800, nullptr);
+        }
+        if (HWND button = control(networkApply)) InvalidateRect(button, nullptr, FALSE);
+    }
+    LRESULT drawRestartCue(NMCUSTOMDRAW& draw) const {
+        if (!cueVisible_) return CDRF_DODEFAULT;
+        if (draw.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYPOSTPAINT;
+        if (draw.dwDrawStage == CDDS_POSTPAINT) {
+            auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+            COLORREF color = highContrast() ? GetSysColor(COLOR_BTNTEXT) :
+                             cueBright_ ? RGB(176, 76, 0) : RGB(215, 134, 36);
+            const auto old = SetDCBrushColor(draw.hdc, color);
+            RECT edge = draw.rc;
+            for (int i = 0; i < scale(2); ++i) {
+                FrameRect(draw.hdc, &edge, brush);
+                InflateRect(&edge, -1, -1);
+            }
+            SetDCBrushColor(draw.hdc, old);
+        }
+        return CDRF_DODEFAULT;
+    }
     void enable() {
         const bool offline = phase_ == Phase::offline;
         const bool ready = phase_ == Phase::ready && current_.has_value();
@@ -574,6 +605,7 @@ private:
         const bool staged = phase_ == Phase::restartPending;
         EnableWindow(control(networkApply), staged || (ready && (dirty_.contains(newIp) ||
             dirty_.contains(newPort) || dirty_.contains(mask) || dirty_.contains(gateway) || dirty_.contains(mac))));
+        updateRestartCue();
         set(networkApply, tr(staged ? L"重启生效 / Restart to apply" : L"应用网络 / Apply network"));
     }
     void renderDeviceDetails() {
@@ -973,7 +1005,18 @@ private:
             paintSections(reinterpret_cast<HDC>(wparam));
             return 0;
         case fitColumns: resizeColumns(); return 0;
+        case WM_TIMER:
+            if (wparam == restartCueTimer && cueVisible_) {
+                cueBright_ = !cueBright_;
+                InvalidateRect(control(networkApply), nullptr, FALSE);
+            }
+            return 0;
+        case WM_SETTINGCHANGE:
+        case WM_THEMECHANGED:
+            updateRestartCue(true);
+            return DefWindowProcW(hwnd_, message, wparam, lparam);
         case WM_SYSCOLORCHANGE:
+            updateRestartCue(true);
             menuColors();
             DeleteObject(dirtyBrush_);
             DeleteObject(infoBrush_);
@@ -1029,6 +1072,8 @@ private:
         }
         case WM_NOTIFY: {
             const auto* note = reinterpret_cast<NMHDR*>(lparam);
+            if (note->idFrom == networkApply && note->code == NM_CUSTOMDRAW)
+                return drawRestartCue(*reinterpret_cast<NMCUSTOMDRAW*>(lparam));
             if (note->idFrom == results) {
                 if (note->code == LVN_ITEMCHANGED || note->code == NM_DBLCLK || note->code == NM_RETURN) {
                     const int index = ListView_GetNextItem(control(results), -1, LVNI_SELECTED);
@@ -1086,7 +1131,7 @@ private:
             DestroyWindow(hwnd_);
             return 0;
         }
-        case WM_DESTROY: session_.reset(); PostQuitMessage(0); return 0;
+        case WM_DESTROY: KillTimer(hwnd_, restartCueTimer); session_.reset(); PostQuitMessage(0); return 0;
         default: return DefWindowProcW(hwnd_, message, wparam, lparam);
         }
     }
@@ -1105,6 +1150,7 @@ private:
     ScanProgress progress_;
     std::wstring readTime_, statusText_{L"未连接 / Disconnected"};
     Phase phase_{Phase::offline};
+    bool cueVisible_{}, cueBright_{};
     std::vector<Item> items_;
     std::vector<Adapter> options_;
     std::vector<Hit> hits_;
