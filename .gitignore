@@ -1,0 +1,7 @@
+# 本机构建产物与发布包
+/build/
+/dist/
+
+# 厂家 Python 示例的本地缓存
+__pycache__/
+*.pyc
