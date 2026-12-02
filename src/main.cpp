@@ -13,16 +13,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         const std::wstring arguments = argv && argc > 1 ? argv[1] : L"";
         const std::wstring parentId = argv && argc == 3 ? argv[2] : L"";
         if (argv) LocalFree(argv);
-        if (arguments == L"--address-helper") {
+        if (arguments == L"--network-helper") {
             wchar_t* end{};
             DWORD parent = std::wcstoul(parentId.c_str(), &end, 10);
-            return parent && !*end ? serveAddressRequests(parent) : 1;
+            return parent && !*end ? serveNetworkRequests(parent) : 1;
         }
-        ElevatedAddresses addressService;
-        const bool direct = isElevated() && arguments != L"--standard-user";
-        const bool broker = !direct && arguments != L"--standard-user" && addressService.request();
+        ElevatedNetwork network;
+        const bool privileged = arguments != L"--standard-user" && network.request();
         AboutActions update;
-        return runWindow(instance, show, direct || broker, broker ? &addressService : nullptr, update);
+        return runWindow(instance, show, privileged, privileged ? &network : nullptr, update);
     } catch (const Failure& error) {
         appMessage(nullptr, error.message.c_str(), L"E1682 配置工具", false);
         return 1;

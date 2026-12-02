@@ -1,4 +1,6 @@
 #include "session.hpp"
+#include "native.hpp"
+#include <utility>
 
 #include <algorithm>
 #include <atomic>
@@ -29,7 +31,7 @@ bool needsAlias(const Target& target) {
 }
 }
 
-Session::Session(bool elevated, std::function<void()> notify, AddressService* service, OpenDevice openDevice)
+Session::Session(bool elevated, std::function<void()> notify, NetworkService* service, OpenDevice openDevice)
     : openDevice_(std::move(openDevice)), service_(service), elevated_(elevated), notify_(std::move(notify)), lease_(service),
       thread_([this](std::stop_token stop) { run(stop); }) {}
 
@@ -82,6 +84,7 @@ void Session::snapshot(const Info& info, Fields applied) {
         std::scoped_lock lock(endpointMutex_);
         Target target = active_;
         target.adapter = sessionAdapter_;
+        target.expectedMac = info.network.mac;
         const bool unverifiedMove = pending_ && previous_ && pendingBoard_ &&
             previous_->endpoint != pending_->endpoint && target.endpoint == pending_->endpoint &&
             !verified(*pendingBoard_, info);
@@ -99,19 +102,42 @@ void Session::pendingEvent(Fields applied) {
     event.kind = EventKind::networkPending;
     event.applied = applied;
     event.previous = previous_;
+    event.adapterKey = sessionAdapter_.key;
     event.pending = pending_;
     emit(std::move(event));
 }
-void Session::disconnect() {
+void Session::closeLink() {
     connection_.close();
+    if (const auto slot = std::exchange(pin_, 0u)) {
+        try { service_->releasePin(slot); }
+        catch (...) { lease_.release(); throw; }
+    }
     lease_.release();
+}
+std::wstring Session::disconnect() {
+    std::wstring error;
+    try { closeLink(); } catch (const Failure& failure) { error = failure.message; }
     online_ = false;
     { std::scoped_lock lock(endpointMutex_); reserved_.clear(); verifiedHit_.reset(); }
     last_.reset();
+    return error;
 }
 void Session::fail(const std::wstring& message) {
-    disconnect();
-    state(Phase::offline, message);
+    auto cleanup = disconnect();
+    state(Phase::offline, cleanup.empty() ? message : std::move(cleanup));
+}
+void Session::renewPin(bool force) {
+    if (pin_ && (force || Clock::now() >= nextPinRenewal_)) {
+        service_->renewPin(pin_);
+        nextPinRenewal_ = Clock::now() + 3s;
+    }
+}
+Info Session::readTarget(const Target& target, std::stop_token stop) {
+    renewPin();
+    const auto info = connection_.info(stop);
+    if (target.expectedMac && (info.network.mac != *target.expectedMac || info.network.endpoint != target.endpoint))
+        throw Failure{L"连接读回的 MAC 或地址与所选设备不符 / Readback MAC or endpoint does not match the selected device"};
+    return info;
 }
 
 void Session::run(std::stop_token stop) {
@@ -126,8 +152,8 @@ void Session::run(std::stop_token stop) {
             if (cancel_.stop_requested()) {
                 cancel_ = std::stop_source{};
                 lock.unlock();
-                disconnect();
-                state(Phase::offline, L"已断开或取消 / Disconnected or cancelled");
+                auto cleanup = disconnect();
+                state(Phase::offline, cleanup.empty() ? L"已断开或取消 / Disconnected or cancelled" : cleanup);
                 continue;
             }
             job.swap(job_);
@@ -137,7 +163,7 @@ void Session::run(std::stop_token stop) {
             if (job) execute(*job, operation);
             else if (online_) {
                 lease_.renew();
-                snapshot(connection_.info(operation));
+                snapshot(readTarget(active_, operation));
             }
         } catch (const Cancelled&) {
             disconnect();
@@ -152,14 +178,23 @@ void Session::run(std::stop_token stop) {
     disconnect();
 }
 void Session::open(const Target& target, std::stop_token stop) {
-    connection_.close();
-    lease_.release();
-    reserve(target.endpoint, false, stop);
+    closeLink();
+    reserve({target.adapter.binding.index, target.endpoint.ip}, false, stop);
     binding_ = target.adapter.binding;
     if (needsAlias(target)) {
         if (!elevated_)
             throw Failure{L"此网段需要管理员权限或有效路由 / This subnet requires administrator access or a route"};
         binding_ = lease_.acquire(target.adapter, target.subnet, target.endpoint.ip, stop);
+    }
+    if (binding_.index ? NeighborPin::recoveryPending(binding_.index, target.endpoint.ip) :
+        std::ranges::any_of(adapters(), [&](const auto& adapter) {
+            return NeighborPin::recoveryPending(adapter.binding.index, target.endpoint.ip);
+        }))
+        throw Failure{L"目标存在待恢复的邻居映射，请重新启动并授权 / Target neighbor recovery pending; restart and authorize the helper"};
+    if (target.directed && target.expectedMac) {
+        if (!service_) throw Failure{L"按 MAC 连接需要管理员权限 / Connecting by MAC requires administrator access"};
+        pin_ = service_->pin(binding_, target.endpoint, *target.expectedMac);
+        nextPinRenewal_ = Clock::now() + 3s;
     }
     if (openDevice_) openDevice_(connection_, target.endpoint, binding_, stop);
     else connection_.open(target.endpoint, binding_, stop);
@@ -167,7 +202,13 @@ void Session::open(const Target& target, std::stop_token stop) {
     if (!binding_.index) {
         const Ip source = connection_.localIp();
         for (const auto& a : adapters()) {
-            if (a.binding.source == source) { sessionAdapter_ = a; break; }
+            if (a.binding.source == source) {
+                sessionAdapter_ = a;
+                std::scoped_lock lock(endpointMutex_);
+                reserved_.erase({0, target.endpoint.ip});
+                reserved_.insert({a.binding.index, target.endpoint.ip});
+                break;
+            }
         }
     }
 }
@@ -177,11 +218,18 @@ std::vector<Subnet> recommendedSubnets(Ip local) {
     return ranges;
 }
 
-void Session::reserve(Endpoint endpoint, bool additional, std::stop_token stop) {
+bool Session::containsAddress(const std::set<ProbeAddress>& entries, ProbeAddress address) {
+    return entries.contains(address) || entries.contains({0, address.ip}) ||
+           (!address.index && std::ranges::any_of(entries, [address](const auto& entry) {
+               return address.sharesLink(entry);
+           }));
+}
+void Session::reserve(ProbeAddress address, bool additional, std::stop_token stop) {
     std::unique_lock lock(endpointMutex_);
     if (!additional) reserved_.clear();
-    reserved_.insert(endpoint.ip);
-    if (!endpointFree_.wait(lock, stop, [&] { return !probing_.contains(endpoint.ip); }))
+    reserved_.insert(address);
+    if (nativeProbe_ && address.sharesLink(nativeProbe_->first)) nativeProbe_->second.request_stop();
+    if (!endpointFree_.wait(lock, stop, [&] { return !containsAddress(probing_, address); }))
         throw Cancelled{};
 }
 
@@ -194,14 +242,16 @@ void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet>
         ScanProgress progress;
         for (auto subnet : ranges) progress.total += subnet.last() - subnet.first() + 1;
         std::mutex reportMutex;
-        std::set<Ip> reported;
+        std::set<std::pair<Endpoint, Mac>> reported;
         auto publish = [&](Hit hit) {
-            if (!reported.insert(hit.target.endpoint.ip).second) return;
+            hit.target.expectedMac = hit.info.network.mac;
+            const bool added = reported.insert({hit.target.endpoint, hit.info.network.mac}).second;
+            if (!added && !hit.target.directed) return;
             Event event{};
             event.kind = EventKind::hit;
             event.hit = std::move(hit);
             emit(std::move(event));
-            ++progress.found;
+            if (added) ++progress.found;
         };
         auto report = [&] {
             std::optional<Hit> live;
@@ -210,7 +260,7 @@ void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet>
                 if (verifiedHit_ && verifiedHit_->target.endpoint.port == port &&
                     verifiedHit_->target.adapter.key == adapter.key &&
                     verifiedHit_->target.adapter.binding.index == adapter.binding.index &&
-                    !reported.contains(verifiedHit_->target.endpoint.ip)) live = verifiedHit_;
+                    !reported.contains({verifiedHit_->target.endpoint, verifiedHit_->info.network.mac})) live = verifiedHit_;
             }
             if (live) {
                 const Ip ip = live->target.endpoint.ip;
@@ -251,6 +301,7 @@ void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet>
                     while (!stop.stop_requested()) {
                         const auto ip = next.fetch_add(1);
                         if (ip > subnet.last()) return;
+                        const ProbeAddress candidate{adapter.binding.index, ip};
                         bool claimed = false;
                         std::optional<Info> found;
                         try {
@@ -261,8 +312,8 @@ void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet>
                                     std::unique_lock slot(pacing);
                                     {
                                         std::scoped_lock lock(endpointMutex_);
-                                        if (!reserved_.contains(ip)) {
-                                            probing_.insert(ip);
+                                        if (!containsAddress(reserved_, candidate)) {
+                                            probing_.insert(candidate);
                                             claimed = true;
                                         }
                                     }
@@ -290,7 +341,7 @@ void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet>
                         }
                         if (claimed) {
                             std::scoped_lock lock(endpointMutex_);
-                            probing_.erase(ip);
+                            probing_.erase(candidate);
                             endpointFree_.notify_all();
                         }
                         if (stop.stop_requested()) return;
@@ -302,6 +353,125 @@ void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet>
                 });
             }
             probes.clear();
+        }
+
+        const auto nativeRange = std::ranges::find_if(ranges, [](const Subnet& range) {
+            return factoryIp >= range.first() && factoryIp <= range.last();
+        });
+        if (nativeRange != ranges.end() && !stop.stop_requested()) {
+            auto setNativeNote = [&](std::wstring text) {
+                std::scoped_lock lock(reportMutex);
+                progress.nativeNote = std::move(text);
+                report();
+            };
+            auto fallback = [&](const std::wstring& reason) {
+                setNativeNote(L"原生发现不可用，已使用 TCP 搜索：" + side(reason, false) +
+                              L" / Native discovery unavailable; used TCP search: " + side(reason, true));
+            };
+            if (!service_) {
+                fallback(L"缺少管理员权限 / Administrator access unavailable");
+            } else {
+                std::stop_source operation;
+                const ProbeAddress candidate{adapter.binding.index, factoryIp};
+                bool claimed{};
+                {
+                    std::scoped_lock lock(endpointMutex_);
+                    if (!containsAddress(reserved_, candidate)) {
+                        probing_.insert(candidate);
+                        nativeProbe_ = {candidate, operation};
+                        claimed = true;
+                    }
+                }
+                if (claimed) {
+                    std::stop_callback cancelled(stop, [&] { operation.request_stop(); });
+                    const auto token = operation.get_token();
+                    const auto deadline = Clock::now() + 30s;
+                    std::jthread timer([&](std::stop_token done) {
+                        std::mutex mutex;
+                        std::condition_variable_any signal;
+                        std::unique_lock lock(mutex);
+                        signal.wait_until(lock, done, deadline, [] { return false; });
+                        if (!done.stop_requested()) operation.request_stop();
+                    });
+                    unsigned unverified{};
+                    try {
+                        setNativeNote(L"正在核验同 IP 设备 / Verifying devices that share an IP");
+                        TemporaryAddress address(service_);
+                        const Target target{{factoryIp, port}, adapter, *nativeRange, {}, true};
+                        auto binding = adapter.binding;
+                        if (needsAlias(target)) binding = address.acquire(adapter, *nativeRange, factoryIp, token);
+                        auto macs = service_->collect(binding, factoryIp, token);
+                        if (!macs.size && std::ranges::any_of(reported, [port](const auto& row) {
+                                return row.first == Endpoint{factoryIp, port};
+                            })) {
+                            // Retry once when TCP already proved the board was reachable.
+                            macs = service_->collect(binding, factoryIp, token);
+                            if (!macs.size) throw Failure{L"未收到目标 ARP 应答 / No target ARP replies captured"};
+                        }
+                        unverified = macs.size + macs.unverified;
+                        for (unsigned i = 0; i < macs.size; ++i) {
+                            pause(token, 0ms);
+                            const auto mac = macs.values[i];
+                            std::optional<Info> found;
+                            // Close the TCP connection before dropping its neighbor mapping.
+                            {
+                                const auto cutoff = std::min(deadline, Clock::now() + 3s);
+                                const auto slot = service_->pin(binding, target.endpoint, mac);
+                                try {
+                                    Connection probe;
+                                    pause(token, std::chrono::ceil<std::chrono::milliseconds>(nextStart - Clock::now()));
+                                    auto budget = [&] { return std::chrono::ceil<std::chrono::milliseconds>(cutoff - Clock::now()); };
+                                    if (openDevice_) openDevice_(probe, target.endpoint, binding, token);
+                                    else {
+                                        const bool opened = probe.startOpen(target.endpoint, binding, token);
+                                        if (!opened) probe.finishOpen(token, std::min(900ms, budget()));
+                                    }
+                                    nextStart = Clock::now() + std::chrono::milliseconds(settings.intervalMs);
+                                    auto info = probe.info(token, std::min(850ms, budget()));
+                                    if (info.network.endpoint == target.endpoint && info.network.mac == mac &&
+                                        probe.echo(token, std::min(800ms, budget())))
+                                        found = info;
+                                } catch (const Failure&) {
+                                    // An ARP responder without a matching protocol reply is not a board.
+                                } catch (...) {
+                                    service_->releasePin(slot);
+                                    throw;
+                                }
+                                service_->releasePin(slot);
+                            }
+                            if (found) {
+                                --unverified;
+                                auto directed = target;
+                                directed.expectedMac = mac;
+                                std::scoped_lock lock(reportMutex);
+                                publish({std::move(directed), *found});
+                                report();
+                            }
+                        }
+                        if (unverified)
+                            setNativeNote(L"未核验的 ARP 候选：" + std::to_wstring(unverified) +
+                                          L" / Unverified ARP candidates: " + std::to_wstring(unverified));
+                        else setNativeNote({});
+                    } catch (const Cancelled&) {
+                        if (stop.stop_requested()) setNativeNote({});
+                        else if (Clock::now() >= deadline)
+                            fallback(L"核验超时，剩余候选 " + std::to_wstring(unverified) +
+                                     L" / Verification timed out, remaining candidates " + std::to_wstring(unverified));
+                        else setNativeNote(L"已让出目标供设备连接 / Target released for device connection");
+                    } catch (const Failure& error) {
+                        fallback(error.message);
+                    } catch (const std::exception&) {
+                        fallback(L"原生核验失败 / Native verification failed");
+                    }
+                    timer.request_stop();
+                    {
+                        std::scoped_lock lock(endpointMutex_);
+                        nativeProbe_.reset();
+                        probing_.erase(candidate);
+                    }
+                    endpointFree_.notify_all();
+                } else setNativeNote(L"目标正在连接或配置，已暂缓同 IP 核验 / Same-IP verification deferred while the target is in use");
+            }
         }
         progress.finished = true;
         progress.stopped = stop.stop_requested();
@@ -329,15 +499,19 @@ void Session::finishRestart(std::stop_token stop) {
     Target target = active_;
     if (pending_) {
         target.endpoint = pending_->endpoint;
+        target.expectedMac = pending_->mac;
+        if (pending_->endpoint.ip != active_.endpoint.ip) target.directed = false;
         if (target.adapter.binding.index && !target.subnet.contains(target.endpoint.ip)) {
             const auto prefix = std::clamp(static_cast<unsigned>(std::popcount(pending_->mask)), 24u, 30u);
             target.subnet = {target.endpoint.ip & prefixMask(prefix), prefix};
         }
     }
-    reserve(target.endpoint, true, stop);
+    reserve({sessionAdapter_.binding.index, target.endpoint.ip}, true, stop);
     { std::scoped_lock lock(endpointMutex_); verifiedHit_.reset(); }
     state(Phase::restarting, L"设备正在重启 / Device restarting");
+    renewPin(true);
     connection_.restart(stop);
+    closeLink();
     online_ = false;
     pause(stop, 5s);
     std::wstring lastFailure;
@@ -345,7 +519,7 @@ void Session::finishRestart(std::stop_token stop) {
     while (Clock::now() < deadline) {
         try {
             open(target, stop);
-            auto info = connection_.info(stop);
+            auto info = readTarget(target, stop);
             if (verified(before, info)) {
                 online_ = true;
                 active_ = target;
@@ -362,14 +536,14 @@ void Session::finishRestart(std::stop_token stop) {
         } catch (const Failure& error) {
             lastFailure = error.message;
         }
-        connection_.close();
+        closeLink();
         pause(stop, 600ms);
     }
     throw Failure{lastFailure.empty() ? L"重启验证超时 / Restart verification timed out" : lastFailure};
 }
 void Session::execute(const Job& job, std::stop_token stop) {
     if (job.action == Action::connect) {
-        disconnect();
+        if (auto cleanup = disconnect(); !cleanup.empty()) throw Failure{cleanup};
         state(Phase::connecting, L"正在连接 / Connecting");
         // The board accepts one effective client. Give its previous probe or
         // user session time to close before starting another handshake.
@@ -378,14 +552,15 @@ void Session::execute(const Job& job, std::stop_token stop) {
             pause(stop, attempt == 0 ? 250ms : 650ms);
             try {
                 open(job.target, stop);
-                info = connection_.info(stop);
+                info = readTarget(job.target, stop);
                 break;
             } catch (const Failure&) {
-                connection_.close();
+                closeLink();
                 if (attempt == 2) throw;
             }
         }
         active_ = job.target;
+        active_.expectedMac = info.network.mac;
         online_ = true;
         snapshot(info);
         if (pending_ && pendingBoard_ && job.target.endpoint == pending_->endpoint &&
@@ -408,8 +583,9 @@ void Session::execute(const Job& job, std::stop_token stop) {
     }
     if (!online_ || !last_) throw Failure{L"请先连接设备 / Connect to the device first"};
     lease_.renew();
+    renewPin(job.action != Action::refresh);
     if (job.action == Action::refresh) {
-        snapshot(connection_.info(stop));
+        snapshot(readTarget(active_, stop));
         return;
     }
     if (job.action == Action::restart) {
@@ -435,7 +611,7 @@ void Session::execute(const Job& job, std::stop_token stop) {
         restore(job.fields, stop);
         return;
     }
-    const auto current = connection_.info(stop);
+    const auto current = readTarget(active_, stop);
     auto desired = job.network;
     if (!has(job.fields, Field::mac)) desired.mac = current.network.mac;
     if (!validNetwork(desired)) {
@@ -465,7 +641,8 @@ void Session::checkDestination(const Info& before, const Network& desired, std::
         throw Failure{L"目标 IP 已被使用 / Target IP is already in use"};
 }
 void Session::stageNetwork(const Info& before, const Network& desired, Fields applied, std::stop_token stop) {
-    reserve(desired.endpoint, true, stop);
+    reserve({sessionAdapter_.binding.index, desired.endpoint.ip}, true, stop);
+    renewPin(true);
     connection_.send(networkCommand(desired), stop);
     if (!previous_) previous_ = before.network;
     pendingBoard_ = before;
@@ -483,7 +660,7 @@ void Session::restore(Fields fields, std::stop_token stop) {
         doneEn += en;
     };
     try {
-        const auto before = connection_.info(stop);
+        const auto before = readTarget(active_, stop);
         auto current = before;
         if (fields & networkFields) {
             const auto desired = restoredNetwork(before.network, fields);
@@ -512,6 +689,8 @@ void Session::restore(Fields fields, std::stop_token stop) {
             try {
                 current = connection_.info(stop);
             } catch (const Failure&) {
+                // The stored MAC is unknown if a directed socket dropped before giving a readback.
+                if (active_.directed) throw;
                 // Some cards drop the old TCP session when their active MAC changes.
                 pause(stop, 500ms);
                 open(active_, stop);
@@ -522,6 +701,13 @@ void Session::restore(Fields fields, std::stop_token stop) {
             if (!matchesBoard(before, current, expected.mac) || !parseMac(formatHex(expected.mac)) ||
                 current.network != expected || current.boot != before.boot)
                 throw Failure{L"恢复 MAC 后回读不符 / Invalid readback after restoring MAC"};
+            if (current.network.mac != before.network.mac) {
+                active_.expectedMac = current.network.mac;
+                if (active_.directed) {
+                    open(active_, stop);
+                    current = readTarget(active_, stop);
+                }
+            }
             previous_ = before.network;
             pendingBoard_ = current;
             pending_ = current.network;

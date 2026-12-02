@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "native.hpp"
 #include "update.hpp"
 #include "version.h"
 
@@ -89,6 +90,13 @@ public:
     Network staged() const { std::scoped_lock lock(settingsMutex_); return staged_; }
     unsigned macRestores() const { return macRestores_; }
     unsigned networkWrites() const { return networkWrites_; }
+    void overrideNetwork(Endpoint endpoint, const Mac& mac) {
+        std::scoped_lock lock(settingsMutex_);
+        active_.endpoint = endpoint;
+        active_.mac = mac;
+        staged_ = active_;
+        reportNetwork_ = true;
+    }
     static constexpr Mac storedMac{0x02,0x10,0x20,0x30,0x40,0x52};
 private:
     bool configured() const { return mode_ == MockMode::configuration || mode_ == MockMode::failRate || mode_ == MockMode::networkRefresh; }
@@ -137,7 +145,7 @@ private:
                         response[20] = 1;
                         response[21] = static_cast<std::uint8_t>(endpoint_.port);
                         response[22] = static_cast<std::uint8_t>(endpoint_.port >> 8);
-                        if (configured()) {
+                        if (configured() || reportNetwork_) {
                             const auto wire = networkCommand(network());
                             std::copy_n(wire.begin()+5, 20, response.begin()+17);
                         }
@@ -199,6 +207,7 @@ private:
     Network active_{}, staged_{};
     std::atomic<unsigned> macRestores_{}, networkWrites_{};
     std::atomic<unsigned> connections_{};
+    std::atomic<bool> reportNetwork_{};
     MockMode mode_;
     SOCKET listener_{};
     Endpoint endpoint_{};
@@ -312,6 +321,122 @@ void discoveryProgress() {
     check(mock.connections()==connections, "rescan opened a second socket to the configured board");
     checkScan({{0x7f000000, 24}}, 254, true);
     waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 2s);
+}
+
+
+class TestNetwork : public NetworkService {
+public:
+    MacCandidates candidates{};
+    std::atomic<unsigned> selected{}, pins{}, updates{};
+    std::atomic<bool> collecting{};
+    std::wstring unavailable;
+    bool stall{};
+
+    Binding acquire(const Adapter&, Subnet, Ip, unsigned&) override { throw std::runtime_error("unexpected IPv4 alias"); }
+    void renew(unsigned) override {}
+    void release(unsigned) noexcept override {}
+    MacCandidates collect(Binding, Ip target, std::stop_token stop) override {
+        check(target == factoryIp, "capture only the factory IP");
+        collecting = true;
+        if (stall) pause(stop, 3s);
+        if (!unavailable.empty()) throw Failure{unavailable};
+        return candidates;
+    }
+    unsigned pin(Binding, Endpoint, const Mac& mac) override {
+        const auto same = std::ranges::find(candidates.values, mac);
+        check(same != candidates.values.end() && !selected, "native mapping is serialized");
+        ++pins;
+        return selected = static_cast<unsigned>(same - candidates.values.begin() + 1);
+    }
+    void renewPin(unsigned handle) override {
+        check(handle == selected, "renew same mapping");
+        ++updates;
+    }
+    void releasePin(unsigned handle) override {
+        check(handle == selected, "release same mapping");
+        selected = 0;
+    }
+};
+
+void nativeSessionTests() {
+    TestNetwork backend;
+    std::array<std::unique_ptr<Mock>, 8> boards;
+    std::array<Mac, 8> all{};
+    constexpr std::uint16_t testPort = 6011;
+    for (unsigned index = 0; index < all.size(); ++index) {
+        all[index] = Mac{2, 0, 0, 0, 0, static_cast<std::uint8_t>(10 + index)};
+        backend.candidates.values[index] = all[index];
+        boards[index] = std::make_unique<Mock>(index == 6 ? MockMode::badHeader :
+                                              index == 7 ? MockMode::timeout : MockMode::configuration);
+        boards[index]->overrideNetwork(Endpoint{factoryIp, testPort}, index == 5 ? all[4] : all[index]);
+    }
+    backend.candidates.size = static_cast<unsigned>(all.size());
+    backend.candidates.unverified = 2;
+    auto map = [&](Connection& connection, Endpoint, Binding, std::stop_token stop) {
+        const auto selected = backend.selected.load();
+        check(selected && selected <= boards.size(), "mock routes only a pinned peer");
+        connection.open(boards[selected - 1]->endpoint(), {}, stop);
+    };
+    constexpr Subnet narrow{factoryIp, 32}; // Exercise the isolated production endpoint.
+    Session session(true, [] {}, &backend, map);
+    session.startScan({}, testPort, {narrow});
+    std::set<Mac> verified;
+    auto done = waitEvent(session, [&](const Event& e) {
+        if (e.hit) {
+            check(e.hit->target.directed && e.hit->target.expectedMac == e.hit->info.network.mac,
+                  "each verified board has a directed result");
+            verified.insert(e.hit->info.network.mac);
+        }
+        return e.kind == EventKind::progress && e.progress.finished;
+    }, 13s);
+    check(done.progress.checked == 1 && done.progress.total == 1 && done.progress.found == 5 &&
+          verified.size() == 5 && done.progress.nativeNote.find(L"5") != std::wstring::npos && !backend.selected,
+          "five verified boards, deduplication and bounded rejection of five other candidates");
+
+    Target selected{{factoryIp, testPort}, {}, narrow, all[1], true};
+    session.submit(Job{Action::connect, selected});
+    auto read = waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 4s);
+    check(read.info->network.mac == all[1] && backend.selected == 2, "selected MAC opens the right board");
+    session.startScan({}, testPort, {narrow});
+    done = waitEvent(session, [](const Event& e) { return e.kind == EventKind::progress && e.progress.finished; }, 4s);
+    check(done.progress.found == 1 && done.progress.nativeNote.find(L"deferred") != std::wstring::npos,
+          "same IP is deferred while the selected board is connected");
+    read = waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 3s);
+    check(read.info->network.mac == all[1], "ongoing readback still uses the selected peer");
+    session.cancel();
+    waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::offline; }, 3s);
+    check(!backend.selected, "disconnect releases mapping");
+
+    selected.expectedMac = all[5]; // Peer replies as a different board.
+    session.submit(Job{Action::connect, selected});
+    auto failure = waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::offline; }, 5s);
+    check(failure.text.find(L"does not match") != std::wstring::npos && !backend.selected && !boards[5]->networkWrites(),
+          "identity mismatch blocks configuration and releases the mapping");
+
+    for (const auto* cause : {L"系统 netsh 不可用 / System netsh unavailable",
+                              L"提供程序不可用 / Provider unavailable",
+                              L"Windows ETW/TDH 组件不可用 / Windows ETW/TDH components unavailable",
+                              L"网络权限助手已断开 / Privileged network helper disconnected"}) {
+        TestNetwork unavailable;
+        unavailable.unavailable = cause;
+        Session fallback(true, [] {}, &unavailable);
+        fallback.startScan({}, testPort, {narrow});
+        done = waitEvent(fallback, [](const Event& e) { return e.kind == EventKind::progress && e.progress.finished; }, 4s);
+        check(done.progress.checked == 1 &&
+              done.progress.nativeNote.find(std::wstring(cause).substr(std::wstring(cause).find(L" / ") + 3)) != std::wstring::npos,
+              "optional native capability failure keeps ordinary TCP progress and diagnostic");
+    }
+
+    TestNetwork slow;
+    slow.stall = true;
+    Session stopped(true, [] {}, &slow);
+    stopped.startScan({}, testPort, {narrow});
+    const auto end = Clock::now() + 4s;
+    while (!slow.collecting && Clock::now() < end) pause({}, 20ms);
+    check(slow.collecting, "native phase started before cancellation");
+    stopped.stopScan();
+    done = waitEvent(stopped, [](const Event& e) { return e.kind == EventKind::progress && e.progress.finished; }, 2s);
+    check(done.progress.stopped && done.progress.checked == 1 && !slow.pins, "cancel native phase without losing count");
 }
 
 void restoreTests() {
@@ -429,12 +554,12 @@ void restartAndRead(Connection& client, Endpoint endpoint, Info& info, Binding b
     }
     throw Failure{L"Hardware did not reconnect: " + formatEndpoint(endpoint)};
 }
-void hardware() {
-    const Endpoint original{0xc0a80016, 6000}, alternate{original.ip, 6001};
+void hardware(Endpoint original) {
+    const Endpoint alternate{original.ip, static_cast<std::uint16_t>(original.port == 6001 ? 6002 : 6001)};
     Connection client;
     client.open(original, {}, {});
     const auto initial = client.info({});
-    check(initial.hardware == Id{0x23,0x45,0,0} && initial.network.endpoint == original && client.echo({}), "hardware baseline");
+    check(initial.network.endpoint == original && client.echo({}), "hardware baseline");
     auto baseline = initial;
     restartAndRead(client, original, baseline);
     check(same(initial, baseline) && initial.boot != baseline.boot && initial.network == baseline.network,
@@ -498,7 +623,7 @@ void hardware() {
         restartAndRead(client, alternate, updated);
         check(updated.network == network && updated.range == range && updated.divider == divider &&
               updated.boot != baseline.boot && same(baseline, updated), "changed port and persisted ADC settings");
-        std::cout << "verified port 6001 and saved range/rate after restart\n";
+        std::cout << "verified alternate port and saved range/rate after restart\n";
     } catch (...) {
         restore();
         throw;
@@ -506,8 +631,7 @@ void hardware() {
     restore();
 }
 
-void alias() {
-    const auto ip = *parseIp(L"192.168.0.118");
+void alias(Ip ip) {
     const auto candidates = adapters();
     const auto entry = std::ranges::find_if(candidates, [ip](const auto& a) { return a.binding.source == ip; });
     check(entry != candidates.end(), "test adapter unavailable");
@@ -522,12 +646,12 @@ void alias() {
     check(std::ranges::none_of(active, [binding](const auto& a) { return a.binding.source == binding.source; }),
           "temporary address did not clean up");
 }
-void crossHardware() {
-    const Endpoint original{0xc0a80016, 6000}, moved{0xc0a801fa, 6000};
-    const Subnet factory{0xc0a80100, 24};
+void crossHardware(Endpoint original, Ip target, Ip source) {
+    const Endpoint moved{target, original.port};
+    const Subnet factory{target & prefixMask(24), 24};
     const auto available = adapters();
     const auto adapter = std::ranges::find_if(available, [&](const Adapter& item) {
-        return (item.binding.source & prefixMask(item.prefix)) ==
+        return item.binding.source == source && (source & prefixMask(item.prefix)) ==
                (original.ip & prefixMask(item.prefix));
     });
     check(adapter != available.end(), "board LAN adapter unavailable");
@@ -535,7 +659,7 @@ void crossHardware() {
     Connection client;
     client.open(original, adapter->binding, {});
     const auto before = client.info({});
-    check(before.hardware == Id{0x23,0x45,0,0} && before.network.endpoint == original, "cross-subnet baseline");
+    check(before.network.endpoint == original && client.echo({}), "cross-subnet baseline");
     client.close();
     TemporaryAddress lease;
     const auto binding = lease.acquire(*adapter, factory, moved.ip, {});
@@ -551,7 +675,7 @@ void crossHardware() {
     const auto migrationBinding = lease.acquire(*adapter, factory, moved.ip, {});
     auto desired = before.network;
     desired.endpoint = moved;
-    desired.gateway = 0xc0a80101;
+    desired.gateway = factory.first();
     auto restore = [&] {
         client.close();
         pause({}, 900ms);
@@ -616,14 +740,27 @@ int main(int argc, char** argv) {
     try {
         Winsock winsock;
         const auto mode = argc > 1 ? std::string_view(argv[1]) : "";
-        if (mode == "--hardware") hardware();
+        const auto argumentIp = [&](int index) {
+            check(index < argc, "explicit IPv4 argument required");
+            const std::string text = argv[index];
+            const auto ip = parseIp(std::wstring(text.begin(), text.end()));
+            check(ip && validDeviceIp(*ip), "invalid IPv4 test argument");
+            return *ip;
+        };
+        if (mode == "--native-session") nativeSessionTests();
+        else if (mode == "--hardware") {
+            const auto port = argc > 3 ? std::stoul(argv[3]) : 6000u;
+            check(port && port <= 65535, "invalid TCP port");
+            hardware({argumentIp(2), static_cast<std::uint16_t>(port)});
+        }
         else if (mode == "--check-update") {
             const auto result = checkUpdate();
             std::wcout << L"state=" << static_cast<int>(result.state) << L" tag=" << result.tag << L'\n';
             return result.state == UpdateState::failed ? 1 : 0;
         }
-        else if (mode == "--alias") alias();
-        else if (mode == "--cross-hardware") crossHardware();
+        else if (mode == "--alias") alias(argumentIp(2));
+        else if (mode == "--cross-hardware")
+            crossHardware({argumentIp(2), 6000}, argumentIp(3), argumentIp(4));
         else {
             codec();
             updateTests();

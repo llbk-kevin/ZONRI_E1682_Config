@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <iphlpapi.h>
 #include <array>
+#include <compare>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -23,7 +24,7 @@ using namespace std::chrono_literals;
 struct Endpoint {
     Ip ip{};
     std::uint16_t port{};
-    bool operator==(const Endpoint&) const = default;
+    auto operator<=>(const Endpoint&) const = default;
 };
 struct Network {
     Endpoint endpoint;
@@ -87,17 +88,27 @@ public:
     Winsock& operator=(const Winsock&) = delete;
 };
 
-class AddressService {
+constexpr unsigned maxNativeMacs = 8;
+struct MacCandidates {
+    std::array<Mac, maxNativeMacs> values{};
+    unsigned size{}, unverified{};
+};
+class NetworkService {
 public:
-    virtual ~AddressService() = default;
+    virtual ~NetworkService() = default;
+    virtual std::wstring startupIssue() const { return {}; }
     virtual Binding acquire(const Adapter&, Subnet, Ip, unsigned& handle) = 0;
     virtual void release(unsigned handle) noexcept = 0;
     virtual void renew(unsigned handle) = 0;
+    virtual MacCandidates collect(Binding, Ip, std::stop_token) = 0;
+    virtual unsigned pin(Binding, Endpoint, const Mac&) = 0;
+    virtual void renewPin(unsigned handle) = 0;
+    virtual void releasePin(unsigned handle) = 0;
 };
 
 class TemporaryAddress {
 public:
-    explicit TemporaryAddress(AddressService* service = nullptr) : service_(service) {}
+    explicit TemporaryAddress(NetworkService* service = nullptr, bool journal = false) : service_(service), journal_(journal) {}
     ~TemporaryAddress();
     TemporaryAddress(const TemporaryAddress&) = delete;
     TemporaryAddress& operator=(const TemporaryAddress&) = delete;
@@ -105,7 +116,8 @@ public:
     void renew();
     void release() noexcept;
 private:
-    AddressService* service_{};
+    NetworkService* service_{};
+    bool journal_{};
     unsigned remote_{};
     MIB_UNICASTIPADDRESS_ROW row_{};
     bool owned_{};
@@ -131,7 +143,7 @@ public:
     void close() noexcept;
     void send(const Bytes& frame, std::stop_token stop);
     Info info(std::stop_token stop, std::chrono::milliseconds timeout = 1500ms);
-    bool echo(std::stop_token stop);
+    bool echo(std::stop_token stop, std::chrono::milliseconds timeout = 800ms);
     void restart(std::stop_token stop);
     Info applyAdc(bool range, std::uint16_t value, std::stop_token stop);
 private:

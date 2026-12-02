@@ -44,7 +44,12 @@ std::optional<std::uint16_t> portNumber(const std::wstring& value) {
 }
 class Window {
 public:
-    Window(bool elevated, AddressService* service, AboutActions& update) : elevated_(elevated), service_(service), update_(update) {}
+    Window(bool elevated, NetworkService* service, AboutActions& update) : elevated_(elevated), service_(service), update_(update) {
+        if (service_) {
+            const auto issue = service_->startupIssue();
+            if (!issue.empty()) { statusText_ = issue; statusError_ = true; }
+        }
+    }
     ~Window() {
         DeleteObject(font_);
         DeleteObject(headingFont_);
@@ -204,6 +209,10 @@ private:
             if (!notes.empty()) notes += L" · ";
             notes += formatIp(skipped.first.base) + L"/" + std::to_wstring(skipped.first.prefix) +
                      L" " + tr(skipped.second);
+        }
+        if (!p.nativeNote.empty()) {
+            if (!notes.empty()) notes += L" · ";
+            notes += tr(p.nativeNote);
         }
         const bool wasEmpty = read(control(scanNote)).empty();
         set(scanNote, notes);
@@ -784,8 +793,9 @@ private:
     }
     void renderHit(const Hit& result) {
         for (auto& hit : hits_) {
-            if (hit.target.endpoint == result.target.endpoint && hit.target.adapter.key == result.target.adapter.key) {
-                hit = result;
+            if (hit.target.endpoint == result.target.endpoint && hit.target.adapter.key == result.target.adapter.key &&
+                hit.info.network.mac == result.info.network.mac) {
+                if (!hit.target.directed || result.target.directed) hit = result;
                 return;
             }
         }
@@ -849,10 +859,13 @@ private:
                 if (!event.pending && pending_ && previous_) {
                     for (std::size_t i = 0; i < hits_.size(); ++i) {
                         auto& hit = hits_[i];
-                        if (hit.target.endpoint != previous_->endpoint || hit.info.network.mac != previous_->mac) continue;
+                        if (hit.target.endpoint != previous_->endpoint || hit.target.adapter.key != event.adapterKey ||
+                            (hit.info.network.mac != previous_->mac && hit.info.network.mac != pending_->mac)) continue;
                         hit.target.endpoint = pending_->endpoint;
                         hit.target.subnet = {pending_->endpoint.ip & prefixMask(24), 24};
                         hit.info.network = *pending_;
+                        hit.target.expectedMac = pending_->mac;
+                        if (pending_->endpoint.ip != previous_->endpoint.ip) hit.target.directed = false;
                         auto endpoint = formatEndpoint(hit.target.endpoint);
                         auto address = formatHex(hit.info.network.mac);
                         ListView_SetItemText(control(results), static_cast<int>(i), 0, endpoint.data());
@@ -860,6 +873,18 @@ private:
                     }
                     set(host, formatIp(pending_->endpoint.ip));
                     set(port, std::to_wstring(pending_->endpoint.port));
+                }
+                if (event.pending && event.previous && event.applied == flag(Field::mac) &&
+                    event.pending->endpoint == event.previous->endpoint) {
+                    for (std::size_t i = 0; i < hits_.size(); ++i) {
+                        auto& hit = hits_[i];
+                        if (hit.target.endpoint != event.previous->endpoint || hit.target.adapter.key != event.adapterKey ||
+                            hit.info.network.mac != event.previous->mac) continue;
+                        hit.info.network.mac = event.pending->mac;
+                        hit.target.expectedMac = event.pending->mac;
+                        auto address = formatHex(event.pending->mac);
+                        ListView_SetItemText(control(results), static_cast<int>(i), 1, address.data());
+                    }
                 }
                 pending_ = event.pending;
                 previous_ = event.previous;
@@ -1337,7 +1362,7 @@ private:
     int wheelX_{}, wheelY_{};
     bool arranging_{};
     bool elevated_{}, english_{}, scanning_{}, stopping_{}, filling_{}, statusError_{};
-    AddressService* service_{};
+    NetworkService* service_{};
     ScanSettings scanSettings_{};
     HMENU settingsMenu_{}, languageMenu_{}, helpMenu_{};
     AboutActions& update_;
@@ -1365,7 +1390,7 @@ RECT e1682::fitWindowToWorkArea(RECT window, RECT work, bool center) {
     return {x, y, x + width, y + height};
 }
 
-int e1682::runWindow(HINSTANCE instance, int show, bool elevated, AddressService* service, AboutActions& update) {
+int e1682::runWindow(HINSTANCE instance, int show, bool elevated, NetworkService* service, AboutActions& update) {
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_LINK_CLASS | ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
     WNDCLASSEXW type{};
