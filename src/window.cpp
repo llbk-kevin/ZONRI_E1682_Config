@@ -448,7 +448,7 @@ private:
         SelectObject(dc, sectionFont_);
         GetTextMetricsW(dc, &tm);
         const int titleHeight = logicalCeiling(tm.tmHeight) + 3;
-        const int field = std::max(25, line + 6), btn = std::max(27, line + 8);
+        const int field = controlHeight(line);
         auto wrappedHeight = [&](int id, int available, HFONT measureFont) {
             SelectObject(dc, measureFont);
             const auto value = read(control(id));
@@ -470,13 +470,12 @@ private:
         const int statusHeight = wrappedHeight(status, statusWidth, headingFont_);
         const int rowPitch = field + 7;
         const int connectionY = line + 5;
-        const int stateOffset = connectionY + btn + gap;
+        const int stateOffset = connectionY + field + gap;
         const int lastReadOffset = stateOffset + statusHeight + 2;
-        const int infoOffset = std::max(lastReadOffset + line, stateOffset + 2 * btn + gap) + 8;
-        const int detailHeight = line + 6, detailPitch = detailHeight + 4;
-        const int cardHeight = 5 * detailPitch + 8;
-        const int adcTop = 5 * rowPitch + btn + gap;
-        const int bodyHeight = std::max(infoOffset + cardHeight, adcTop + 2 * btn + gap);
+        const int networkApplyY = 5 * rowPitch;
+        const int detailsY = std::max({lastReadOffset + line + gap, stateOffset + 2 * field + 2 * gap,
+                                      networkApplyY + field + gap - 3 * rowPitch});
+        const int bodyHeight = detailsY + 4 * rowPitch + field;
         HWND list = control(results);
         RECT header{};
         GetWindowRect(ListView_GetHeader(list), &header);
@@ -486,7 +485,7 @@ private:
             5 * (rowHeight > 0 ? rowHeight : scale(line + 6)) + 2 * GetSystemMetricsForDpi(SM_CYEDGE, dpi_));
         const int filtersY = titleTop + titleHeight + 7;
         const int controlsY = filtersY + line + 5;
-        const int searchY = controlsY + field + 8, listY = searchY + btn + 8;
+        const int searchY = controlsY + field + 8, listY = searchY + field + 8;
         minimum_ = {baseWidth, std::max(baseHeight, listY + listMinimum + noteHeight + 10 +
             sectionGap + titleHeight + 8 + bodyHeight + edge + inset)};
         const DWORD oldStyle = GetWindowLongW(hwnd_, GWL_STYLE);
@@ -547,10 +546,10 @@ private:
         ShowWindow(control(subnet), custom ? SW_SHOWNOACTIVATE : SW_HIDE);
         place(searchPortLabel, portX, filtersY, portWidth, line);
         place(searchPort, portX, controlsY, portWidth, field);
-        place(search, x, searchY, 108, btn);
+        place(search, x, searchY, 108, field);
         const int barX = x + 108 + gap, countX = right - 224;
-        for (int id : {progressBar, progressStill}) place(id, barX, searchY + (btn - 14) / 2, countX - gap - barX, 14);
-        place(progressText, countX, searchY + (btn - line) / 2, right - countX, line);
+        for (int id : {progressBar, progressStill}) place(id, barX, searchY + (field - 14) / 2, countX - gap - barX, 14);
+        place(progressText, countX, searchY + (field - line) / 2, right - countX, line);
 
         // Anchor the settings grid to the bottom; the list receives any extra window height.
         const int bodyY = height - edge - inset - bodyHeight;
@@ -566,16 +565,16 @@ private:
         place(portLabel, leftPort, bodyY, devicePortWidth, line);
         place(host, x, bodyY + line + 5, hostWidth, field);
         place(port, leftPort, bodyY + line + 5, devicePortWidth, field);
-        place(connect, leftPort + devicePortWidth + gap, bodyY + line + 5, actionWidth, btn);
+        place(connect, leftPort + devicePortWidth + gap, bodyY + line + 5, actionWidth, field);
         place(status, x, bodyY + stateOffset, col - actionWidth - gap, statusHeight);
         place(lastRead, x, bodyY + lastReadOffset, col - actionWidth - gap, line);
-        place(restart, x + col - actionWidth, bodyY + stateOffset, actionWidth, btn);
-        place(restore, x + col - actionWidth, bodyY + stateOffset + btn + gap, actionWidth, btn);
-        infoCard_ = {scale(x), scale(bodyY + infoOffset), scale(x + col), scale(bodyY + infoOffset + cardHeight)};
+        place(restart, x + col - actionWidth, bodyY + stateOffset, actionWidth, field);
+        place(restore, x + col - actionWidth, bodyY + stateOffset + field + gap, actionWidth, field);
+        constexpr int detailLabelWidth = 110;
         for (int i = 0; i < 5; ++i) {
-            const int y = bodyY + infoOffset + 6 + i * detailPitch;
-            place(firstDetailLabel + i, x + 8, y + (detailHeight - line) / 2, 98, line);
-            place(firstDetail + i, x + 110, y, col - 118, detailHeight);
+            const int y = bodyY + detailsY + i * rowPitch;
+            place(firstDetailLabel + i, x, y + (field - line) / 2, detailLabelWidth - 4, line);
+            place(firstDetail + i, x + detailLabelWidth, y, col - detailLabelWidth, field);
         }
 
         SelectObject(dc, font_);
@@ -592,18 +591,22 @@ private:
             place(firstNetworkLabel + i, rx, y + (field - line) / 2, labelWidth - 4, line);
             place(newIp + i, rx + labelWidth, y, col - labelWidth, field);
         }
-        place(networkApply, rx + labelWidth, bodyY + 5 * rowPitch, col - labelWidth, btn);
+        place(networkApply, rx + labelWidth, bodyY + networkApplyY, col - labelWidth, field);
         constexpr int applyWidth = 76;
-        const int adcY = bodyY + adcTop, adcX = rx + labelWidth;
-        const int applyX = right - applyWidth, adcWidth = applyX - gap - adcX;
-        place(range, adcX, adcY, adcWidth, 140);
+        const int rangeY = bodyY + detailsY + 3 * rowPitch, rateY = rangeY + rowPitch;
+        const int adcX = rx + labelWidth, applyX = right - applyWidth;
+        const int adcWidth = applyX - gap - adcX;
+        place(range, adcX, rangeY, adcWidth, 140);
+        place(rangeLabel, rx, rangeY + (field - line) / 2, labelWidth, line);
+        place(rateLabel, rx, rateY + (field - line) / 2, labelWidth, line);
+        place(rate, adcX, rateY, adcWidth, field);
+        place(rateApply, applyX, rateY, applyWidth, field);
 
         SelectObject(dc, old);
         ReleaseDC(hwnd_, dc);
         frames_[0] = {scale(edge), scale(titleTop + titleHeight / 2), scale(width - edge), scale(searchBottom)};
         frames_[1] = {scale(edge), scale(titleY + titleHeight / 2), scale(width - edge), scale(height - edge)};
         for (auto& frame : frames_) OffsetRect(&frame, -scroll_.x, -scroll_.y);
-        OffsetRect(&infoCard_, -scroll_.x, -scroll_.y);
         middleX_ = scale(mid) - scroll_.x;
         if (batch) EndDeferWindowPos(batch);
         // A drop-down list chooses its closed height after it receives its font and bounds.
@@ -616,19 +619,16 @@ private:
         };
         alignFilter(searchPort, portX, portWidth);
         if (custom) alignFilter(subnet, cidrX, subnetWidth);
-        GetWindowRect(control(range), &closed);
+        const HWND rangeBox = control(range);
+        GetWindowRect(rangeBox, &closed);
+        const int rowHeightPixels = scale(rangeY + field) - scale(rangeY);
+        const auto selectionHeight = SendMessageW(rangeBox, CB_GETITEMHEIGHT, -1, 0);
+        const int adjustment = rowHeightPixels - (closed.bottom - closed.top);
+        if (adjustment && selectionHeight != CB_ERR)
+            SendMessageW(rangeBox, CB_SETITEMHEIGHT, -1, std::max<LRESULT>(1, selectionHeight + adjustment));
+        GetWindowRect(rangeBox, &closed);
         MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&closed), 2);
-        const int adcHeight = closed.bottom - closed.top;
-        const int rateY = closed.bottom + scale(gap);
-        auto placeAdc = [&](int id, int left, int top, int width, int height) {
-            SetWindowPos(control(id), nullptr, scale(left) - scroll_.x, top,
-                         scale(left + width) - scale(left), height, SWP_NOZORDER | SWP_NOACTIVATE);
-        };
-        placeAdc(rangeApply, applyX, closed.top, applyWidth, adcHeight);
-        placeAdc(rate, adcX, rateY, adcWidth, adcHeight);
-        placeAdc(rateApply, applyX, rateY, applyWidth, adcHeight);
-        placeAdc(rangeLabel, rx, closed.top + (adcHeight - scale(line)) / 2, labelWidth, scale(line));
-        placeAdc(rateLabel, rx, rateY + (adcHeight - scale(line)) / 2, labelWidth, scale(line));
+        alignFilter(rangeApply, applyX, applyWidth);
         resizeColumns();
         PostMessageW(hwnd_, fitColumns, 0, 0);
         arranging_ = false;
@@ -670,11 +670,6 @@ private:
         SelectObject(dc, dividerPen);
         MoveToEx(dc, middleX_, lower.top + scale(10), nullptr);
         LineTo(dc, middleX_, lower.bottom - scale(10));
-        if (infoCard_.right > infoCard_.left && infoCard_.bottom > infoCard_.top) {
-            SelectObject(dc, infoBrush_);
-            const int cardRadius = scale(4);
-            RoundRect(dc, infoCard_.left, infoCard_.top, infoCard_.right, infoCard_.bottom, cardRadius, cardRadius);
-        }
         SelectObject(dc, oldBrush);
         SelectObject(dc, oldPen);
         DeleteObject(borderPen);
@@ -1219,8 +1214,7 @@ private:
             if (highContrast()) return DefWindowProcW(hwnd_, message, wparam, lparam);
             auto dc = reinterpret_cast<HDC>(wparam);
             const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lparam));
-            if ((id >= firstDetail && id < firstDetail + 5) ||
-                (id >= firstDetailLabel && id < firstDetailLabel + 5)) {
+            if (id >= firstDetail && id < firstDetail + 5) {
                 SetBkColor(dc, RGB(246, 248, 250));
                 SetTextColor(dc, RGB(52, 62, 74));
                 return reinterpret_cast<LRESULT>(infoBrush_);
@@ -1337,7 +1331,7 @@ private:
     HWND hwnd_{}, tooltip_{};
     HFONT font_{}, headingFont_{}, sectionFont_{};
     HBRUSH dirtyBrush_{}, infoBrush_{};
-    RECT frames_[2]{}, infoCard_{};
+    RECT frames_[2]{};
     int middleX_{}, editing_{};
     UINT dpi_{96};
     SIZE minimum_{baseWidth, baseHeight};

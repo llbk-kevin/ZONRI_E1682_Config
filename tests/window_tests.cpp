@@ -178,7 +178,8 @@ void checkLayout(HWND w, HWND list, int dpi) {
           r(103).top == r(101).top && r(103).bottom == r(101).bottom, "search port differs from closed combo");
     check(r(103).right == r(106).right && !(GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE), "search port placement");
     check(r(103).left-r(101).right <= MulDiv(13,dpi,96), "phantom custom subnet gap");
-    check(r(107).right < r(108).left && r(108).right < r(109).left && r(109).top==r(108).top,
+    check(r(107).right < r(108).left && r(108).right < r(109).left && r(109).top==r(108).top &&
+          r(109).bottom==r(108).bottom && r(107).bottom==r(108).bottom,
           "connection actions must share the endpoint row");
     for (int id : {133,134}) check(std::abs((r(id).right-r(id).left)-(r(109).right-r(109).left))<=1 &&
           std::abs((r(id).bottom-r(id).top)-(r(109).bottom-r(109).top))<=1,"equal maintenance buttons");
@@ -206,7 +207,11 @@ void checkLayout(HWND w, HWND list, int dpi) {
           r(126).left==r(128).left && r(128).right==first.right, "sampling grid under network");
     check(r(125).top==r(126).top && r(125).bottom==r(126).bottom &&
           r(127).top==r(128).top && r(127).bottom==r(128).bottom &&
-          r(127).bottom-r(127).top==r(125).bottom-r(125).top, "sampling controls share closed combo height");
+          std::abs((r(127).bottom-r(127).top)-(r(125).bottom-r(125).top))<=1, "sampling controls share closed combo height");
+    const int pitch = r(117).top-r(116).top;
+    check(std::abs(r(141).top-r(140).top-pitch)<=1 && std::abs(r(127).top-r(125).top-pitch)<=1 &&
+          r(125).top==r(143).top && r(125).bottom==r(143).bottom &&
+          r(127).top==r(144).top && r(127).bottom==r(144).bottom, "shared rows for network, ADC and read-only fields");
     check(ListView_GetCountPerPage(list)>=5 && r(201).top-r(106).bottom>=MulDiv(27,dpi,96), "five rows and section spacing");
     LOGFONTW title{}, body{};
     GetObjectW(reinterpret_cast<HFONT>(SendDlgItemMessageW(w,200,WM_GETFONT,0,0)),sizeof(title),&title);
