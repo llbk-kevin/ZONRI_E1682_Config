@@ -299,7 +299,7 @@ private:
         setTooltip(restart, tr(L"直接重启当前已连接的 E1682 设备 / Soft-restart the currently connected E1682 device"));
         setTooltip(restore, tr(L"选择需要恢复为出厂默认值的参数项目 / Choose individual settings to restore to factory defaults"));
         setTooltip(mac, tr(L"修改后随网络参数一起生效；未修改时保持设备当前 MAC / Applied with network settings when edited; otherwise keeps current MAC"));
-        setTooltip(rate, tr(L"有效采样率范围约 1.984–200 kS/s，应用后立即保存为上电配置 / Valid range: ~1.984–200 kS/s; saved for startup once applied"));
+        setTooltip(rate, tr(L"采样率约 1.983673–200 kS/s。目标值按整数分频取整，应用后显示实际读回值并保存为上电配置。 / About 1.983673–200 kS/s. The target is rounded to an integer divider. Apply saves the setting and displays the actual readback."));
         if (hits_.empty()) InvalidateRect(control(results), nullptr, TRUE);
         renderStatus();
         renderProgress();
