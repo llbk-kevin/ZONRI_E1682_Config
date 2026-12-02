@@ -3,6 +3,7 @@
 
 #include <commctrl.h>
 #include <uxtheme.h>
+#include <vssym32.h>
 #include <algorithm>
 #include <cwchar>
 #include <memory>
@@ -57,6 +58,7 @@ public:
         DeleteObject(sectionFont_);
         DeleteObject(dirtyBrush_);
         DeleteObject(infoBrush_);
+        if (resizeTheme_) CloseThemeData(resizeTheme_);
     }
     void fitToMonitor(bool center, bool initial = false) {
         MONITORINFO monitor{};
@@ -102,7 +104,7 @@ private:
     }
 
     void add(int id, const wchar_t* kind, const wchar_t* text, DWORD styles, DWORD extended = 0) {
-        HWND item = CreateWindowExW(extended, kind, text, WS_CHILD | WS_VISIBLE | styles,
+        HWND item = CreateWindowExW(extended, kind, text, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | styles,
                                     0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                                     GetModuleHandleW(nullptr), nullptr);
         handles_[id] = item;
@@ -114,6 +116,13 @@ private:
         if (message == WM_SETFOCUS)
             PostMessageW(self->hwnd_, revealFocus, reinterpret_cast<WPARAM>(child), 0);
         const int id = GetDlgCtrlID(child);
+        if (self->sizing_ && (message == WM_PRINT || message == WM_PRINTCLIENT) && self->previewBounds(id))
+            return 0;
+        if (self->sizing_ && (message == WM_ENABLE || message == CB_SETCURSEL || message == CB_RESETCONTENT ||
+                             message == WM_SETFOCUS || message == WM_KILLFOCUS)) {
+            if (const auto* preview = self->previewBounds(id))
+                InvalidateRect(self->hwnd_, preview, FALSE);
+        }
         if (id == results && ((message == WM_SIZE && std::max(0, LOWORD(l) - 1) != self->columnWidth_) ||
             (message == WM_STYLECHANGED && static_cast<int>(w) == GWL_STYLE &&
              ((reinterpret_cast<STYLESTRUCT*>(l)->styleOld ^ reinterpret_cast<STYLESTRUCT*>(l)->styleNew) & WS_VSCROLL))))
@@ -408,6 +417,8 @@ private:
         handles_[statusBar] = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | SBT_TOOLTIPS,
             0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(statusBar)),
             GetModuleHandleW(nullptr), nullptr);
+        // Scrollable controls can extend into the footer in a small viewport.
+        SetWindowPos(control(statusBar), HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         populateAdapters(preference(L"Adapter"), parseIp(preference(L"AdapterSource")).value_or(0), true);
         fontAndLayout(GetDpiForWindow(hwnd_));
         language();
@@ -517,9 +528,91 @@ private:
             GetWindowRect(combo, &r);
             return static_cast<int>(r.bottom - r.top);
         };
+        metrics_.adapterHeight = closedHeight(adapter, 220);
         metrics_.filterHeight = closedHeight(scope, 180);
         metrics_.rangeHeight = closedHeight(range, 140);
         for (auto& entry : placements_) entry.reset();
+    }
+    struct ComboPreview {
+        int id;
+        std::optional<RECT> bounds;
+    };
+    RECT* previewBounds(int id) {
+        for (auto& combo : resizeCombos_)
+            if (combo.id == id && combo.bounds) return &*combo.bounds;
+        return nullptr;
+    }
+    int closedComboHeight(int id) const {
+        if (id == adapter) return metrics_.adapterHeight;
+        return id == range ? metrics_.rangeHeight : metrics_.filterHeight;
+    }
+    void refreshResizeTheme() {
+        if (resizeTheme_) CloseThemeData(resizeTheme_);
+        resizeTheme_ = sizing_ && !highContrast() ? OpenThemeData(hwnd_, L"COMBOBOX") : nullptr;
+    }
+    void beginResize() {
+        sizing_ = true;
+        refreshResizeTheme();
+        // Moving a closed combo also resizes its list window. Mask it until the sizing loop ends.
+        for (auto& preview : resizeCombos_) {
+            const HWND combo = control(preview.id);
+            if (!placements_[preview.id] || SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)) continue;
+            const auto emptyRegion = CreateRectRgn(0, 0, 0, 0);
+            if (!emptyRegion) continue;
+            if (!SetWindowRgn(combo, emptyRegion, FALSE)) {
+                DeleteObject(emptyRegion);
+                continue;
+            }
+            preview.bounds = placements_[preview.id];
+            preview.bounds->bottom = preview.bounds->top + closedComboHeight(preview.id);
+            InvalidateRect(hwnd_, &*preview.bounds, TRUE);
+        }
+    }
+    void endResize() {
+        if (!sizing_) return;
+        sizing_ = false;
+        refreshResizeTheme();
+        for (auto& preview : resizeCombos_) {
+            if (!preview.bounds) continue;
+            InvalidateRect(hwnd_, &*preview.bounds, TRUE);
+        }
+        arrange();
+        for (auto& preview : resizeCombos_) {
+            if (!preview.bounds) continue;
+            preview.bounds.reset();
+            SetWindowRgn(control(preview.id), nullptr, TRUE);
+        }
+    }
+    void paintResizeCombos(HDC dc) const {
+        if (!sizing_) return;
+        for (const auto& preview : resizeCombos_) {
+            if (!preview.bounds || !RectVisible(dc, &*preview.bounds)) continue;
+            const RECT box = *preview.bounds;
+            const HWND combo = control(preview.id);
+            const bool enabled = IsWindowEnabled(combo);
+            RECT arrow = box;
+            arrow.left = std::max(arrow.left, arrow.right - metrics_.verticalBar);
+            if (resizeTheme_ &&
+                SUCCEEDED(DrawThemeBackground(resizeTheme_, dc, CP_READONLY, enabled ? CBRO_NORMAL : CBRO_DISABLED, &box, nullptr))) {
+                DrawThemeBackground(resizeTheme_, dc, CP_DROPDOWNBUTTONRIGHT, enabled ? CBXSR_NORMAL : CBXSR_DISABLED, &arrow, nullptr);
+            } else {
+                FillRect(dc, &box, GetSysColorBrush(enabled ? COLOR_WINDOW : COLOR_BTNFACE));
+                FrameRect(dc, &box, GetSysColorBrush(COLOR_3DSHADOW));
+                InflateRect(&arrow, -1, -1);
+                DrawFrameControl(dc, &arrow, DFC_SCROLL, DFCS_SCROLLCOMBOBOX | (enabled ? 0 : DFCS_INACTIVE));
+            }
+            RECT text{box.left + scale(4), box.top + 1, arrow.left - scale(3), box.bottom - 1};
+            const auto value = read(combo);
+            const auto oldFont = SelectObject(dc, font_);
+            const int oldMode = SetBkMode(dc, TRANSPARENT);
+            const auto color = SetTextColor(dc, GetSysColor(enabled ? COLOR_WINDOWTEXT : COLOR_GRAYTEXT));
+            DrawTextW(dc, value.c_str(), static_cast<int>(value.size()), &text,
+                      DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            if (enabled && GetFocus() == combo) DrawFocusRect(dc, &text);
+            SetTextColor(dc, color);
+            SetBkMode(dc, oldMode);
+            SelectObject(dc, oldFont);
+        }
     }
     void arrange() {
         if (arranging_ || !font_ || !control(rateApply) || IsIconic(hwnd_)) return;
@@ -552,8 +645,12 @@ private:
             horizontal = availableWidth - (vertical ? metrics_.verticalBar : 0) < scale(minimum_.cx);
             vertical = availableHeight - (horizontal ? metrics_.horizontalBar : 0) < scale(minimum_.cy);
         }
-        if (horizontal != oldHorizontal) ShowScrollBar(hwnd_, SB_HORZ, horizontal);
-        if (vertical != oldVertical) ShowScrollBar(hwnd_, SB_VERT, vertical);
+        if (horizontal != oldHorizontal && vertical != oldVertical && horizontal == vertical) {
+            ShowScrollBar(hwnd_, SB_BOTH, horizontal);
+        } else {
+            if (horizontal != oldHorizontal) ShowScrollBar(hwnd_, SB_HORZ, horizontal);
+            if (vertical != oldVertical) ShowScrollBar(hwnd_, SB_VERT, vertical);
+        }
         GetClientRect(hwnd_, &client);
         if (footerClient_.cx != client.right || footerClient_.cy != client.bottom) {
             SendDlgItemMessageW(hwnd_, statusBar, WM_SIZE, 0, 0);
@@ -575,6 +672,7 @@ private:
         const int height = std::max<int>(minimum_.cy, client.bottom * 96 / static_cast<int>(dpi_));
         const int right = width - x, mid = width / 2;
         const int col = mid - inset - x, rx = right - col;
+        bool scrollRepaint = false;
         auto updateScroll = [&](int bar, bool visible, int content, int page, LONG& position) {
             position = std::clamp<LONG>(position, 0, std::max(0, content - page));
             auto& previous = scrollbar_[bar];
@@ -587,17 +685,32 @@ private:
             if (shape == previous) return;
             SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS, 0, content - 1,
                             static_cast<UINT>(page), position, 0};
-            SetScrollInfo(hwnd_, bar, &info, TRUE);
+            const bool quiet = sizing_;
+            SetScrollInfo(hwnd_, bar, &info, !quiet);
+            scrollRepaint |= quiet;
             previous = shape;
         };
         updateScroll(SB_HORZ, horizontal, scale(width), client.right, scroll_.x);
         updateScroll(SB_VERT, vertical, scale(height), client.bottom, scroll_.y);
+        if (scrollRepaint) RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_NOCHILDREN);
         struct Move { int id; std::optional<RECT> old; };
         std::array<Move, lastControl + 1> moves{};
         unsigned moveCount = 0;
         const auto placePixels = [&](int id, int x, int y, int cw, int ch) {
             const RECT rect{x - scroll_.x, y - scroll_.y, x - scroll_.x + cw, y - scroll_.y + ch};
             auto& previous = placements_[id];
+            if (sizing_) {
+                if (auto* preview = previewBounds(id)) {
+                    RECT closed = rect;
+                    closed.bottom = closed.top + closedComboHeight(id);
+                    if (!EqualRect(preview, &closed)) {
+                        InvalidateRect(hwnd_, preview, TRUE);
+                        InvalidateRect(hwnd_, &closed, TRUE);
+                        *preview = closed;
+                    }
+                    return;
+                }
+            }
             if (previous && EqualRect(&*previous, &rect)) return;
             moves[moveCount++] = {id, previous};
             previous = rect;
@@ -801,9 +914,15 @@ private:
         if (width == columnWidth_) return;
         columnWidth_ = width;
         constexpr int edges[]{0, 24, 48, 77, 100};
+        const bool batch = sizing_;
+        if (batch) SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         for (int i = 0; i < 4; ++i) {
             const int column = MulDiv(width, edges[i+1], 100) - MulDiv(width, edges[i], 100);
             if (ListView_GetColumnWidth(list, i) != column) ListView_SetColumnWidth(list, i, column);
+        }
+        if (batch) {
+            SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+            RedrawWindow(list, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
         }
     }
     void menuColors() {
@@ -1269,7 +1388,15 @@ private:
         switch (message) {
         case WM_CREATE: create(); return 0;
         case WM_COMMAND: action(LOWORD(wparam), HIWORD(wparam)); return 0;
-        case WM_SIZE: arrange(); return 0;
+        case WM_ENTERSIZEMOVE: sizeLoop_ = true; return 0;
+        case WM_EXITSIZEMOVE:
+            sizeLoop_ = false;
+            endResize();
+            return 0;
+        case WM_SIZE:
+            if (sizeLoop_ && !sizing_ && !arranging_ && wparam == SIZE_RESTORED) beginResize();
+            arrange();
+            return 0;
         case WM_WINDOWPOSCHANGING: {
             auto& position = *reinterpret_cast<WINDOWPOS*>(lparam);
             if (!font_ || IsIconic(hwnd_) || IsZoomed(hwnd_)) break;
@@ -1312,12 +1439,14 @@ private:
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(hwnd_, &paint);
             paintSections(dc);
+            paintResizeCombos(dc);
             EndPaint(hwnd_, &paint);
             return 0;
         }
         case WM_PRINTCLIENT:
             DefWindowProcW(hwnd_, message, wparam, lparam);
             paintSections(reinterpret_cast<HDC>(wparam));
+            paintResizeCombos(reinterpret_cast<HDC>(wparam));
             return 0;
         case fitColumns: resizeColumns(); return 0;
         case WM_TIMER:
@@ -1331,12 +1460,14 @@ private:
             [[fallthrough]];
         case WM_THEMECHANGED:
             refreshContrast();
+            if (sizing_) refreshResizeTheme();
             menuColors();
             if (font_) fontAndLayout(dpi_);
             updateRestartCue(true);
             return DefWindowProcW(hwnd_, message, wparam, lparam);
         case WM_SYSCOLORCHANGE:
             refreshContrast();
+            if (sizing_) refreshResizeTheme();
             updateRestartCue(true);
             menuColors();
             DeleteObject(dirtyBrush_);
@@ -1468,7 +1599,7 @@ private:
     std::array<std::wstring, 3> statusParts_;
     struct LayoutMetrics {
         int line{}, titleHeight{}, field{}, actionWidth{}, readWidth{}, labelWidth{}, listMinimum{};
-        int filterHeight{}, rangeHeight{}, verticalBar{}, horizontalBar{}, footerInset{};
+        int adapterHeight{}, filterHeight{}, rangeHeight{}, verticalBar{}, horizontalBar{}, footerInset{};
         std::array<std::array<int, 2>, 2> titles{};
     } metrics_;
     std::array<HWND, lastControl + 1> handles_{};
@@ -1485,7 +1616,9 @@ private:
     SIZE minimum_{baseWidth, baseHeight};
     POINT scroll_{};
     int wheelX_{}, wheelY_{};
-    bool arranging_{};
+    std::array<ComboPreview, 3> resizeCombos_{{{adapter, {}}, {scope, {}}, {range, {}}}};
+    HTHEME resizeTheme_{};
+    bool arranging_{}, sizeLoop_{}, sizing_{};
     bool elevated_{}, english_{}, scanning_{}, stopping_{}, filling_{}, statusError_{};
     NetworkService* service_{};
     ScanSettings scanSettings_{};

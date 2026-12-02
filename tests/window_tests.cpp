@@ -179,6 +179,7 @@ void checkStatusBar(HWND w, int dpi) {
     RECT client{};
     GetClientRect(w, &client);
     MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
+    check(GetTopWindow(w) == bar, "scrollable siblings can paint over the status bar");
     const auto footer = bounds(bar);
     check(footer.left == client.left && footer.right == client.right &&
           footer.bottom == client.bottom && footer.top < footer.bottom,
@@ -412,6 +413,22 @@ void viewportTests(HWND w) {
     SendMessageW(w,WM_HSCROLL,SB_LEFT,0);
     SetDlgItemTextW(w,107,L"192.168.1.250");
 }
+void checkComboPopup(HWND combo, int rows) {
+    const auto selection = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    const bool wasEnabled = IsWindowEnabled(combo) != FALSE;
+    if (!wasEnabled) EnableWindow(combo, TRUE);
+    SendMessageW(combo, CB_SHOWDROPDOWN, TRUE, 0);
+    COMBOBOXINFO info{};
+    info.cbSize = sizeof(info);
+    const bool opened = GetComboBoxInfo(combo, &info) && IsWindowVisible(info.hwndList);
+    const auto popup = bounds(info.hwndList);
+    const auto rowHeight = SendMessageW(combo, CB_GETITEMHEIGHT, 0, 0);
+    SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+    if (!wasEnabled) EnableWindow(combo, FALSE);
+    check(opened && rowHeight > 0 && popup.bottom - popup.top >= rows * rowHeight,
+          "combo popup lost rows after resizing");
+    check(SendMessageW(combo, CB_GETCURSEL, 0, 0) == selection, "resize changed combo selection");
+}
 void resizeSweep(HWND w, HWND list, int dpi) {
     const auto original = bounds(w);
     const auto resize = [&](int width, int height) {
@@ -419,6 +436,11 @@ void resizeSweep(HWND w, HWND list, int dpi) {
                      SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
     };
     SetDlgItemTextW(w,107,L"192.168.0.022");
+    const int combos[]{100, 101, 125};
+    RECT startingCombos[std::size(combos)]{};
+    const auto region = CreateRectRgn(0, 0, 0, 0);
+    check(region != nullptr, "could not inspect combo clipping");
+    for (unsigned i = 0; i < std::size(combos); ++i) startingCombos[i] = bounds(GetDlgItem(w,combos[i]));
     SendMessageW(w, WM_ENTERSIZEMOVE, 0, 0);
     for (const auto size : {SIZE{700,540}, SIZE{850,590}, SIZE{960,720}, SIZE{810,560}, SIZE{640,450}, SIZE{970,730}}) {
         resize(size.cx, size.cy);
@@ -430,8 +452,19 @@ void resizeSweep(HWND w, HWND list, int dpi) {
             return footer.right == client.right && footer.bottom == client.bottom;
         }, "resize handling");
         checkStatusBar(w, dpi);
+        for (unsigned i = 0; i < std::size(combos); ++i) {
+            const auto combo = GetDlgItem(w,combos[i]);
+            const auto actual = bounds(combo);
+            // Window-to-screen translation may change when the work area clamps the main window.
+            check(actual.right - actual.left == startingCombos[i].right - startingCombos[i].left &&
+                  GetWindowRgn(combo,region) == NULLREGION,
+                  "native combo was resized or exposed during the sizing loop");
+        }
     }
     SendMessageW(w, WM_EXITSIZEMOVE, 0, 0);
+    for (int id : combos)
+        check(GetWindowRgn(GetDlgItem(w,id),region) != NULLREGION, "native combo still clipped after sizing");
+    DeleteObject(region);
     ShowWindow(w, SW_MAXIMIZE);
     wait([&] { return IsZoomed(w) != FALSE; }, "maximize during resize sweep");
     checkStatusBar(w, dpi);
@@ -449,6 +482,8 @@ void resizeSweep(HWND w, HWND list, int dpi) {
         return total == std::max<LONG>(0, client.right - 1) && !(GetWindowLongW(list,GWL_STYLE) & WS_HSCROLL);
     }, "final list columns after resize");
     check(text(w,107)==L"192.168.0.022", "resize and maximize overwrote pending text");
+    checkComboPopup(GetDlgItem(w,101), 3);
+    checkComboPopup(GetDlgItem(w,125), 2);
     SetDlgItemTextW(w,107,L"192.168.1.250");
 }
 
