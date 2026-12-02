@@ -347,19 +347,91 @@ void copyDetails(HWND w) {
     }
     AttachThreadInput(GetCurrentThreadId(),ui,FALSE);
 }
+void topologyTests() {
+    const RECT left{-1600,-280,0,820}, right{0,100,1536,924}, upper{600,-1000,1440,-50};
+    const RECT oldAreas[]{left,right,upper}, remaining[]{right,upper};
+    const RECT outer{-390,-185,650,540};
+    const RECT caption{-355,-176,420,-146};
+    const auto origin = windowRecoveryOrigin(outer, caption, oldAreas, remaining, right);
+    check(origin && origin->x >= right.left && origin->y >= right.top, "disconnected monitor left no recovery origin");
+    auto moved = caption;
+    OffsetRect(&moved, origin->x - outer.left, origin->y - outer.top);
+    RECT visible{};
+    check(IntersectRect(&visible,&moved,&right), "recovered title still inaccessible");
+    const RECT straddling{-300,130,360,162};
+    check(!windowRecoveryOrigin(outer,straddling,oldAreas,remaining,right), "accessible straddling title was recentered");
+    const RECT barelyVisible{-400,119,1,152};
+    check(!windowRecoveryOrigin(outer,barelyVisible,oldAreas,remaining,right), "reachable title sliver was recentered");
+    const RECT neverVisible{1500,-200,1800,-165};
+    check(!windowRecoveryOrigin(outer,neverVisible,oldAreas,remaining,right), "pre-existing offscreen title was recentered");
+    check(!windowRecoveryOrigin(outer,caption,oldAreas,oldAreas,right), "unchanged display geometry recovered a window");
+    const RECT oversized{-1600,-200,1000,1100};
+    const RECT small{40,50,600,360};
+    const RECT reduced[]{small};
+    const RECT oversizedCaption{-1560,-191,850,-161};
+    const auto oversizedOrigin = windowRecoveryOrigin(oversized,oversizedCaption,oldAreas,reduced,small);
+    check(oversizedOrigin && oversizedOrigin->x == small.left && oversizedOrigin->y == small.top,
+          "oversized window could not recover onto a small display");
+    auto oversizedMoved = oversizedCaption;
+    OffsetRect(&oversizedMoved, oversizedOrigin->x - oversized.left, oversizedOrigin->y - oversized.top);
+    check(IntersectRect(&visible,&oversizedMoved,&small), "oversized recovery left the title unreachable");
+}
+void movementTests(HWND w, int dpi) {
+    const auto initial = bounds(w);
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    check(GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST),&monitor), "test monitor unavailable");
+    const auto area = monitor.rcWork;
+    const LONG width = initial.right - initial.left, height = initial.bottom - initial.top;
+    const auto place = [&](LONG x, LONG y) {
+        check(SetWindowPos(w,nullptr,x,y,0,0,SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE), "move request failed");
+        const RECT expected{x,y,x+width,y+height};
+        const auto actual = bounds(w);
+        check(EqualRect(&expected,&actual), "ordinary movement was clamped");
+    };
+    const LONG x = area.left + (area.right - area.left - width) / 2;
+    const LONG y = area.top + (area.bottom - area.top - height) / 2;
+    SendMessageW(w,WM_ENTERSIZEMOVE,0,0);
+    place(x, area.top-22);
+    place(x, area.bottom-height+23);
+    const auto outside = bounds(w);
+    SendMessageW(w,WM_EXITSIZEMOVE,0,0);
+    SendMessageW(w,WM_DISPLAYCHANGE,32,0);
+    SendMessageW(w,WM_SETTINGCHANGE,SPI_SETWORKAREA,0);
+    std::this_thread::sleep_for(80ms);
+    const auto settled = bounds(w);
+    check(EqualRect(&outside,&settled), "unchanged display event or drag end moved the window");
+    place(initial.left,initial.top);
+
+    // Begin a preview, inject a mixed-DPI suggestion beyond the normal work area, then release.
+    SendMessageW(w,WM_ENTERSIZEMOVE,0,0);
+    SetWindowPos(w,nullptr,0,0,width-23,height-17,SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    const auto region = CreateRectRgn(0,0,0,0);
+    const auto combo = GetDlgItem(w,101);
+    check(region && GetWindowRgn(combo,region) == NULLREGION, "resize preview did not start");
+    RECT suggested{x,area.top-24,x+width+12,area.top-24+height+8};
+    const auto mixed = dpi == 144 ? 96 : 144;
+    SendMessageW(w,WM_DPICHANGED,MAKELONG(mixed,mixed),reinterpret_cast<LPARAM>(&suggested));
+    const auto dpiResult = bounds(w);
+    check(EqualRect(&suggested,&dpiResult), "DPI suggestion was clamped to a display");
+    checkStatusBar(w,mixed);
+    check(GetWindowRgn(combo,region) == NULLREGION, "DPI switch exposed sizing preview native child");
+    SendMessageW(w,WM_EXITSIZEMOVE,0,0);
+    check(GetWindowRgn(combo,region) != NULLREGION, "DPI preview did not restore the native child");
+    DeleteObject(region);
+    SendMessageW(w,WM_DPICHANGED,MAKELONG(dpi,dpi),reinterpret_cast<LPARAM>(&initial));
+}
+
 void viewportTests(HWND w) {
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
     GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &monitor);
-    const auto initial = bounds(w);
-    check(initial.left >= monitor.rcWork.left && initial.top >= monitor.rcWork.top &&
-          initial.right <= monitor.rcWork.right && initial.bottom <= monitor.rcWork.bottom, "startup outside work area");
     for (const auto screen : {SIZE{1280, 720}, SIZE{1920, 1080}}) {
         // Reserve a taskbar and also exercise a secondary monitor with a negative origin.
         const RECT work{-screen.cx, 40, 0, screen.cy};
         for (const int dpi : {96, 120, 144}) {
             RECT proposed{0, 0, MulDiv(896, dpi, 96), MulDiv(660, dpi, 96)};
-            const auto centered = fitWindowToWorkArea(proposed, work, true);
+            const auto centered = centerWindowInWorkArea(proposed, work);
             check(centered.left >= work.left && centered.top >= work.top && centered.right <= work.right &&
                   centered.bottom <= work.bottom, "small-screen work area containment");
             check(std::abs(centered.left + centered.right - work.left - work.right) <= 1 &&
@@ -455,7 +527,7 @@ void resizeSweep(HWND w, HWND list, int dpi) {
         for (unsigned i = 0; i < std::size(combos); ++i) {
             const auto combo = GetDlgItem(w,combos[i]);
             const auto actual = bounds(combo);
-            // Window-to-screen translation may change when the work area clamps the main window.
+            // Only the outer window can change its screen origin during the sizing loop.
             check(actual.right - actual.left == startingCombos[i].right - startingCombos[i].left &&
                   GetWindowRgn(combo,region) == NULLREGION,
                   "native combo was resized or exposed during the sizing loop");
@@ -499,6 +571,11 @@ void exercise(HWND w) {
     GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST), &startupMonitor);
     check(std::abs(startup.left+startup.right-startupMonitor.rcWork.left-startupMonitor.rcWork.right)<=1 &&
           std::abs(startup.top+startup.bottom-startupMonitor.rcWork.top-startupMonitor.rcWork.bottom)<=1, "initial window center");
+    check(startup.left >= startupMonitor.rcWork.left && startup.top >= startupMonitor.rcWork.top &&
+          startup.right <= startupMonitor.rcWork.right && startup.bottom <= startupMonitor.rcWork.bottom,
+          "startup outside cursor monitor work area");
+    topologyTests();
+    movementTests(w,GetDpiForWindow(w));
     HWND list = GetDlgItem(w,106);
     for (int i = 0; i < 22; ++i) {
         LVITEMW row{}; row.mask = LVIF_TEXT; row.iItem = i; row.pszText = const_cast<wchar_t*>(L"test");

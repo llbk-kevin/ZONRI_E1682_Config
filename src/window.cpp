@@ -8,6 +8,7 @@
 #include <cwchar>
 #include <memory>
 #include <set>
+#include <tuple>
 
 namespace {
 using namespace e1682;
@@ -27,6 +28,7 @@ enum Control {
 constexpr UINT_PTR restartCueTimer = 1;
 constexpr UINT fitColumns = WM_APP + 2;
 constexpr UINT revealFocus = WM_APP + 3;
+constexpr UINT checkDisplayAreas = WM_APP + 4;
 constexpr int baseWidth = 880, baseHeight = 568;
 constexpr int edge = 12, inset = 15, gap = 12, sectionGap = 18, titleTop = 6;
 constexpr int lastControl = firstDetailLabel + 4;
@@ -45,6 +47,21 @@ std::optional<std::uint16_t> portNumber(const std::wstring& value) {
     if (!number || number > 65535) return {};
     return static_cast<std::uint16_t>(number);
 }
+std::vector<RECT> monitorWorkAreas() {
+    std::vector<RECT> areas;
+    const BOOL complete = EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM context) -> BOOL {
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (GetMonitorInfoW(monitor, &info) && !IsRectEmpty(&info.rcWork))
+            reinterpret_cast<std::vector<RECT>*>(context)->push_back(info.rcWork);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&areas));
+    if (!complete) return {};
+    std::ranges::sort(areas, [](const RECT& a, const RECT& b) {
+        return std::tie(a.left, a.top, a.right, a.bottom) < std::tie(b.left, b.top, b.right, b.bottom);
+    });
+    return areas;
+}
 class Window {
 public:
     Window(bool elevated, NetworkService* service, AboutActions& update) : elevated_(elevated), service_(service), update_(update) {
@@ -60,19 +77,13 @@ public:
         DeleteObject(infoBrush_);
         if (resizeTheme_) CloseThemeData(resizeTheme_);
     }
-    void fitToMonitor(bool center, bool initial = false) {
-        MONITORINFO monitor{};
-        monitor.cbSize = sizeof(monitor);
-        GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor);
-        RECT bounds{};
-        GetWindowRect(hwnd_, &bounds);
-        if (initial) {
-            bounds = {0, 0, scale(minimum_.cx), scale(minimum_.cy) + statusBarHeight()};
-            AdjustWindowRectExForDpi(&bounds, WS_OVERLAPPEDWINDOW, TRUE, 0, dpi_);
-        }
-        bounds = fitWindowToWorkArea(bounds, monitor.rcWork, center);
+    void centerAtStartup(const RECT& work) {
+        RECT bounds{0, 0, scale(minimum_.cx), scale(minimum_.cy) + statusBarHeight()};
+        AdjustWindowRectExForDpi(&bounds, WS_OVERLAPPEDWINDOW, TRUE, 0, dpi_);
+        bounds = centerWindowInWorkArea(bounds, work);
         SetWindowPos(hwnd_, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
                      bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        workAreas_ = monitorWorkAreas();
     }
     static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
         auto self = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -85,6 +96,42 @@ public:
         return self->dispatch(message, wparam, lparam);
     }
 private:
+    void queueDisplayCheck() {
+        if (!displayCheckPending_) displayCheckPending_ = PostMessageW(hwnd_, checkDisplayAreas, 0, 0) != FALSE;
+    }
+    RECT draggableCaption() const {
+        TITLEBARINFOEX info{};
+        info.cbSize = sizeof(info);
+        SendMessageW(hwnd_, WM_GETTITLEBARINFOEX, 0, reinterpret_cast<LPARAM>(&info));
+        // The standard caption rectangle excludes the system menu and includes the buttons.
+        auto caption = info.rcTitleBar;
+        for (int i = 2; i <= CCHILDREN_TITLEBAR; ++i) {
+            RECT overlap{};
+            if (!(info.rgstate[i] & STATE_SYSTEM_INVISIBLE) && IntersectRect(&overlap, &caption, &info.rgrect[i]))
+                caption.right = overlap.left;
+        }
+        return caption;
+    }
+    void checkWorkAreas() {
+        if (sizeLoop_) return;
+        displayCheckPending_ = false;
+        auto areas = monitorWorkAreas();
+        if (areas.empty() || std::ranges::equal(workAreas_, areas, [](const RECT& a, const RECT& b) {
+            return EqualRect(&a, &b) != FALSE;
+        })) return;
+
+        if (IsWindowVisible(hwnd_) && !IsIconic(hwnd_) && !IsZoomed(hwnd_)) {
+            RECT bounds{};
+            MONITORINFO info{};
+            info.cbSize = sizeof(info);
+            if (GetWindowRect(hwnd_, &bounds) &&
+                GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &info)) {
+                if (const auto origin = windowRecoveryOrigin(bounds, draggableCaption(), workAreas_, areas, info.rcWork))
+                    SetWindowPos(hwnd_, nullptr, origin->x, origin->y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        workAreas_ = std::move(areas);
+    }
     struct Item { HWND handle; std::wstring caption; };
     HWND control(int id) const { return handles_[id]; }
     void set(int id, const std::wstring& value) {
@@ -425,7 +472,7 @@ private:
         session_ = std::make_unique<Session>(elevated_, [this] { PostMessageW(hwnd_, changed, 0, 0); }, service_);
         enable();
     }
-    void fontAndLayout(UINT dpi) {
+    void fontAndLayout(UINT dpi, const RECT* suggested = nullptr) {
         dpi_ = dpi ? dpi : 96;
         auto style = messageFont(dpi_);
         auto oldFont = font_, oldSection = sectionFont_;
@@ -447,7 +494,14 @@ private:
             SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, scale(300));
         }
         setWindowIcons(hwnd_, dpi_);
+        if (sizing_) refreshResizeTheme();
         measureLayout();
+        if (suggested) {
+            applyingDpiBounds_ = true;
+            SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                         suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            applyingDpiBounds_ = false;
+        }
         arrange();
         RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
@@ -1392,29 +1446,13 @@ private:
         case WM_EXITSIZEMOVE:
             sizeLoop_ = false;
             endResize();
+            if (displayCheckPending_) checkWorkAreas();
             return 0;
         case WM_SIZE:
+            if (applyingDpiBounds_) return 0;
             if (sizeLoop_ && !sizing_ && !arranging_ && wparam == SIZE_RESTORED) beginResize();
             arrange();
             return 0;
-        case WM_WINDOWPOSCHANGING: {
-            auto& position = *reinterpret_cast<WINDOWPOS*>(lparam);
-            if (!font_ || IsIconic(hwnd_) || IsZoomed(hwnd_)) break;
-            RECT current{}; GetWindowRect(hwnd_, &current);
-            const LONG x = position.flags & SWP_NOMOVE ? current.left : position.x;
-            const LONG y = position.flags & SWP_NOMOVE ? current.top : position.y;
-            const LONG width = position.flags & SWP_NOSIZE ? current.right-current.left : position.cx;
-            const LONG height = position.flags & SWP_NOSIZE ? current.bottom-current.top : position.cy;
-            RECT requested{x,y,x+width,y+height};
-            MONITORINFO monitor{}; monitor.cbSize=sizeof(monitor);
-            GetMonitorInfoW(MonitorFromRect(&requested,MONITOR_DEFAULTTONEAREST), &monitor);
-            const auto fitted = fitWindowToWorkArea(requested,monitor.rcWork,false);
-            if (fitted.left!=x || fitted.top!=y) position.flags &= ~SWP_NOMOVE;
-            if (fitted.right-fitted.left!=width || fitted.bottom-fitted.top!=height) position.flags &= ~SWP_NOSIZE;
-            position.x=fitted.left; position.y=fitted.top;
-            position.cx=fitted.right-fitted.left; position.cy=fitted.bottom-fitted.top;
-            break;
-        }
         case revealFocus: reveal(reinterpret_cast<HWND>(wparam)); return 0;
         case WM_HSCROLL: scrollBar(SB_HORZ, LOWORD(wparam)); return 0;
         case WM_VSCROLL: scrollBar(SB_VERT, LOWORD(wparam)); return 0;
@@ -1434,7 +1472,10 @@ private:
             arrange();
             return 0;
         }
-        case WM_DISPLAYCHANGE: fitToMonitor(false); arrange(); return 0;
+        case WM_DISPLAYCHANGE:
+            queueDisplayCheck();
+            return DefWindowProcW(hwnd_, message, wparam, lparam);
+        case checkDisplayAreas: checkWorkAreas(); return 0;
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(hwnd_, &paint);
@@ -1456,11 +1497,13 @@ private:
             }
             return 0;
         case WM_SETTINGCHANGE:
-            if (wparam == SPI_SETWORKAREA) { fitToMonitor(false); arrange(); }
+            if (wparam == SPI_SETWORKAREA) {
+                queueDisplayCheck();
+                return DefWindowProcW(hwnd_, message, wparam, lparam);
+            }
             [[fallthrough]];
         case WM_THEMECHANGED:
             refreshContrast();
-            if (sizing_) refreshResizeTheme();
             menuColors();
             if (font_) fontAndLayout(dpi_);
             updateRestartCue(true);
@@ -1506,26 +1549,9 @@ private:
             }
             return DefWindowProcW(hwnd_, message, wparam, lparam);
         }
-        case WM_GETMINMAXINFO: {
-            auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-            RECT rect{0, 0, scale(320), scale(240)};
-            AdjustWindowRectExForDpi(&rect, WS_OVERLAPPEDWINDOW, TRUE, 0, dpi_);
-            MONITORINFO monitor{};
-        monitor.cbSize = sizeof(monitor);
-            GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor);
-            info->ptMinTrackSize = {std::min(rect.right - rect.left, monitor.rcWork.right - monitor.rcWork.left),
-                                    std::min(rect.bottom - rect.top, monitor.rcWork.bottom - monitor.rcWork.top)};
-            return 0;
-        }
         case WM_DPICHANGED: {
-            auto bounds = *reinterpret_cast<RECT*>(lparam);
-            MONITORINFO monitor{};
-        monitor.cbSize = sizeof(monitor);
-            GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &monitor);
-            bounds = fitWindowToWorkArea(bounds, monitor.rcWork, false);
-            fontAndLayout(HIWORD(wparam));
-            SetWindowPos(hwnd_, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
-                         bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            const auto suggested = *reinterpret_cast<const RECT*>(lparam);
+            fontAndLayout(HIWORD(wparam), &suggested);
             return 0;
         }
         case WM_NOTIFY: {
@@ -1629,6 +1655,8 @@ private:
     std::wstring readTime_, statusText_{L"未连接 / Disconnected"};
     Phase phase_{Phase::offline};
     bool cueVisible_{}, cueBright_{};
+    bool applyingDpiBounds_{}, displayCheckPending_{};
+    std::vector<RECT> workAreas_;
     std::vector<Item> items_;
     std::vector<Adapter> options_;
     std::vector<Hit> hits_;
@@ -1638,14 +1666,26 @@ private:
 };
 }
 
-RECT e1682::fitWindowToWorkArea(RECT window, RECT work, bool center) {
+RECT e1682::centerWindowInWorkArea(RECT window, RECT work) {
     const LONG width = std::min(window.right - window.left, work.right - work.left);
     const LONG height = std::min(window.bottom - window.top, work.bottom - work.top);
-    const LONG x = center ? work.left + (work.right - work.left - width) / 2 :
-                           std::clamp(window.left, work.left, work.right - width);
-    const LONG y = center ? work.top + (work.bottom - work.top - height) / 2 :
-                           std::clamp(window.top, work.top, work.bottom - height);
+    const LONG x = work.left + (work.right - work.left - width) / 2;
+    const LONG y = work.top + (work.bottom - work.top - height) / 2;
     return {x, y, x + width, y + height};
+}
+
+std::optional<POINT> e1682::windowRecoveryOrigin(RECT outer, RECT caption, std::span<const RECT> previous,
+                                                  std::span<const RECT> current, RECT destination) {
+    if (IsRectEmpty(&outer) || IsRectEmpty(&caption) || IsRectEmpty(&destination) || current.empty()) return {};
+    const auto accessible = [&](std::span<const RECT> areas) {
+        return std::ranges::any_of(areas, [&](const RECT& area) {
+            RECT visible{};
+            return IntersectRect(&visible, &caption, &area) != FALSE;
+        });
+    };
+    if (!accessible(previous) || accessible(current)) return {};
+    const auto centered = centerWindowInWorkArea(outer, destination);
+    return POINT{centered.left, centered.top};
 }
 
 int e1682::runWindow(HINSTANCE instance, int show, bool elevated, NetworkService* service, AboutActions& update) {
@@ -1675,7 +1715,7 @@ int e1682::runWindow(HINSTANCE instance, int show, bool elevated, NetworkService
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, monitor.rcWork.left, monitor.rcWork.top, rect.right - rect.left,
         rect.bottom - rect.top, nullptr, nullptr, instance, &window);
     if (!hwnd) return 1;
-    window.fitToMonitor(true, true);
+    window.centerAtStartup(monitor.rcWork);
     ShowWindow(hwnd, show);
     MSG message{};
     int result;
