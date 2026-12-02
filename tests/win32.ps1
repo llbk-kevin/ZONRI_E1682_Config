@@ -64,7 +64,7 @@ public static class E1682Smoke {
             buffer = VirtualAllocEx(process, IntPtr.Zero, size, 0x3000, 4);
             if (buffer == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
             // SB_GETTEXTW uses an address in the target process.
-            int chars = Msg(status, 0x40D, (IntPtr)pane, buffer).ToInt32() & 0xffff;
+            int chars = Msg(status, 0x40D, (IntPtr)(pane + 1), buffer).ToInt32() & 0xffff;
             if (chars >= bytes.Length / 2) throw new InvalidOperationException("Status pane exceeds test buffer");
             UIntPtr read;
             if (!ReadProcessMemory(process, buffer, bytes, size, out read))

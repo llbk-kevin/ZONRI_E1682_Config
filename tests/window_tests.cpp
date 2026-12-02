@@ -170,12 +170,12 @@ void scaleDialog(HWND dialog, int dpi) {
     RedrawWindow(dialog,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE|RDW_ERASE);
 }
 
-void checkStatusBar(HWND w) {
+void checkStatusBar(HWND w, int dpi) {
     const auto bar = GetDlgItem(w, 112);
     wchar_t className[32]{};
     GetClassNameW(bar, className, static_cast<int>(std::size(className)));
     check(std::wstring_view(className) == STATUSCLASSNAMEW &&
-          SendMessageW(bar, SB_GETPARTS, 0, 0) == 3, "native three-part status bar");
+          SendMessageW(bar, SB_GETPARTS, 0, 0) == 4, "native status bar with three messages and a margin");
     RECT client{};
     GetClientRect(w, &client);
     MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
@@ -183,11 +183,20 @@ void checkStatusBar(HWND w) {
     check(footer.left == client.left && footer.right == client.right &&
           footer.bottom == client.bottom && footer.top < footer.bottom,
           "status bar stays within the client bottom");
-    RECT part[3]{};
-    for (int i = 0; i < 3; ++i)
+    RECT part[4]{};
+    for (int i = 0; i < 4; ++i)
         check(SendMessageW(bar, SB_GETRECT, i, reinterpret_cast<LPARAM>(&part[i])) != FALSE &&
               part[i].left < part[i].right && (i == 0 || part[i].left >= part[i-1].right),
               "status panes overlap or have no width");
+    const int inset = part[1].left + 2;
+    check(std::abs(inset - MulDiv(12, dpi, 96)) <= MulDiv(4, dpi, 96),
+          "connection status aligns with the section inset");
+    const auto margin = SendMessageW(bar, SB_GETTEXTLENGTHW, 0, 0);
+    check(LOWORD(margin) == 0 && (HIWORD(margin) & SBT_NOBORDERS), "empty leading pane is borderless");
+    wchar_t status[1024]{}, tooltip[1024]{};
+    auto present = SendMessageW(bar, SB_GETTEXTW, 1, reinterpret_cast<LPARAM>(status));
+    SendMessageW(bar, SB_GETTIPTEXTW, MAKEWPARAM(1, std::size(tooltip)), reinterpret_cast<LPARAM>(tooltip));
+    check(LOWORD(present) && std::wstring_view(status) == tooltip, "connection status has complete tooltip text");
 }
 
 void checkStatusUpdates(HWND w, bool english) {
@@ -214,7 +223,7 @@ void checkStatusUpdates(HWND w, bool english) {
     for (const auto* note : {english ? L"Verifying devices that share an IP" : L"正在核验同 IP 设备",
                             english ? L"Native discovery unavailable; used TCP search: permission denied" :
                                       L"原生发现不可用，已使用 TCP 搜索：缺少权限", L""}) {
-        SendMessageW(bar, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(note));
+        SendMessageW(bar, SB_SETTEXTW, 3, reinterpret_cast<LPARAM>(note));
         const HWND last = GetDlgItem(w,128);
         RedrawWindow(bar,nullptr,nullptr,RDW_UPDATENOW|RDW_INVALIDATE);
         check(IsWindow(last) && geometry() == original, "search status changes content or scroll geometry");
@@ -251,7 +260,7 @@ void checkLayout(HWND w, HWND list, int dpi) {
         ReleaseDC(GetDlgItem(w,id),dc);
         check(button.right-button.left >= extent.cx+MulDiv(16,dpi,96), "maintenance caption fits");
     }
-    checkStatusBar(w);
+    checkStatusBar(w, dpi);
     for (int id=140;id<145;++id) {
         check(r(id).left==r(140).left && r(id).right==r(140).right &&
               r(id).left>r(230+id-140).right, "hardware information columns");
@@ -364,7 +373,7 @@ void viewportTests(HWND w) {
                 SendMessageW(w, WM_HSCROLL, SB_RIGHT, 0);
                 RECT client{}; GetClientRect(w, &client);
                 MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
-                checkStatusBar(w);
+                checkStatusBar(w, dpi);
                 const auto bottom = bounds(GetDlgItem(w,128));
                 check(bottom.bottom <= bounds(GetDlgItem(w,112)).top && bottom.right <= client.right, "bottom controls inaccessible");
                 SendMessageW(w, WM_VSCROLL, SB_TOP, 0);
@@ -420,12 +429,12 @@ void resizeSweep(HWND w, HWND list, int dpi) {
             const auto footer = bounds(GetDlgItem(w,112));
             return footer.right == client.right && footer.bottom == client.bottom;
         }, "resize handling");
-        checkStatusBar(w);
+        checkStatusBar(w, dpi);
     }
     SendMessageW(w, WM_EXITSIZEMOVE, 0, 0);
     ShowWindow(w, SW_MAXIMIZE);
     wait([&] { return IsZoomed(w) != FALSE; }, "maximize during resize sweep");
-    checkStatusBar(w);
+    checkStatusBar(w, dpi);
     ShowWindow(w, SW_RESTORE);
     wait([&] { return !IsZoomed(w) && !IsIconic(w); }, "restore during resize sweep");
     SetWindowPos(w, nullptr, original.left, original.top, original.right - original.left, original.bottom - original.top,
@@ -535,7 +544,7 @@ void exercise(HWND w) {
     SetWindowTextW(GetDlgItem(w, 107), L"bad-ip");
     SendMessageW(w, WM_COMMAND, 109, 0);
     wchar_t error[1024]{};
-    SendDlgItemMessageW(w,112,SB_GETTEXTW,0,reinterpret_cast<LPARAM>(error));
+    SendDlgItemMessageW(w,112,SB_GETTEXTW,1,reinterpret_cast<LPARAM>(error));
     check(std::wstring_view(error).find(L"IPv4") != std::wstring_view::npos, "invalid host error status");
     SetWindowTextW(GetDlgItem(w, 107), L"192.168.1.250");
 }

@@ -227,8 +227,9 @@ private:
         if (statusParts_[part] == text) return;
         statusParts_[part] = text;
         const auto value = reinterpret_cast<LPARAM>(statusParts_[part].c_str());
-        SendDlgItemMessageW(hwnd_, statusBar, SB_SETTEXTW, part, value);
-        SendDlgItemMessageW(hwnd_, statusBar, SB_SETTIPTEXTW, part, value);
+        // Native pane zero is the leading margin.
+        SendDlgItemMessageW(hwnd_, statusBar, SB_SETTEXTW, part + 1, value);
+        SendDlgItemMessageW(hwnd_, statusBar, SB_SETTIPTEXTW, part + 1, value);
     }
     void renderStatus() {
         auto text = tr(statusText_);
@@ -455,6 +456,9 @@ private:
         GetClientRect(hwnd_, &client);
         footerClient_ = {client.right, client.bottom};
         footerParts_.fill(0);
+        int footerBorders[3]{};
+        SendMessageW(footer, SB_GETBORDERS, 0, reinterpret_cast<LPARAM>(footerBorders));
+        metrics_.footerInset = std::max(1, scale(edge) - footerBorders[2] - scale(2));
 
         HDC dc = GetDC(hwnd_);
         const auto previous = SelectObject(dc, font_);
@@ -557,11 +561,14 @@ private:
         }
         client.bottom = std::max<LONG>(0, client.bottom - statusBarHeight());
         const int statusWidth = client.right;
-        const int readPart = std::min(readWidth, statusWidth / 3);
-        const int connectionPart = (statusWidth - readPart) * 2 / 5;
-        const std::array parts{connectionPart, connectionPart + readPart, -1};
+        const int margin = metrics_.footerInset;
+        const int readPart = std::min(readWidth, (statusWidth - margin) / 3);
+        const int connectionPart = margin + (statusWidth - margin - readPart) * 2 / 5;
+        const std::array parts{margin, connectionPart, connectionPart + readPart, -1};
         if (parts != footerParts_) {
             SendDlgItemMessageW(hwnd_, statusBar, SB_SETPARTS, parts.size(), reinterpret_cast<LPARAM>(parts.data()));
+            if (footerParts_.back() != -1)
+                SendDlgItemMessageW(hwnd_, statusBar, SB_SETTEXTW, SBT_NOBORDERS, reinterpret_cast<LPARAM>(L""));
             footerParts_ = parts;
         }
         const int width = std::max<int>(minimum_.cx, client.right * 96 / static_cast<int>(dpi_));
@@ -1461,14 +1468,14 @@ private:
     std::array<std::wstring, 3> statusParts_;
     struct LayoutMetrics {
         int line{}, titleHeight{}, field{}, actionWidth{}, readWidth{}, labelWidth{}, listMinimum{};
-        int filterHeight{}, rangeHeight{}, verticalBar{}, horizontalBar{};
+        int filterHeight{}, rangeHeight{}, verticalBar{}, horizontalBar{}, footerInset{};
         std::array<std::array<int, 2>, 2> titles{};
     } metrics_;
     std::array<HWND, lastControl + 1> handles_{};
     std::array<std::optional<RECT>, lastControl + 1> placements_;
     std::array<std::array<int, 3>, 2> scrollbar_{};
     SIZE footerClient_{};
-    std::array<int, 3> footerParts_{};
+    std::array<int, 4> footerParts_{};
     int footerHeight_{}, columnWidth_{-1};
     bool highContrast_{}, customVisible_{true}, columnFitPending_{};
     HBRUSH dirtyBrush_{}, infoBrush_{};
