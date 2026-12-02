@@ -231,6 +231,11 @@ bool startTrace(Etw& etw, const std::wstring& path, const GUID& guid, std::stop_
     }
     GetExitCodeProcess(child.hProcess, &exitCode);
     CloseHandle(child.hProcess);
+    if (exitCode == 0) {
+        // A successful netsh invocation can leave tracing helpers running on older Windows.
+        limits.BasicLimitInformation.LimitFlags = 0;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) exitCode = ~0u;
+    }
     CloseHandle(job);
     return exitCode == 0 && traceOwner(etw, path).has_value();
 }
