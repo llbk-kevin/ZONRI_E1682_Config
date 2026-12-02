@@ -41,8 +41,12 @@ void codec() {
     const auto subnet = parseSubnet(L"192.168.1.250/24");
     check(subnet && formatIp(subnet->first()) == L"192.168.1.1" &&
           formatIp(subnet->last()) == L"192.168.1.254", "CIDR bounds");
-    check(parseRate(L"200") == 650 && parseRate(L"10") == 13000 && !parseRate(L"0") &&
-          !parseRate(L"201") && parseRate(formatRate(65535)) == 65535, "sample rate validation");
+    check(parseRate(L"200") == 650 && parseRate(L"10") == 13000 && parseRate(L"62.5") == 2080 &&
+          parseRate(L"123") == 1057 && formatRate(1057) == L"122.989593", "sample rate quantization");
+    check(!parseRate(L"0") && !parseRate(L"1.9836") && !parseRate(L"200.16") && !parseRate(L"10.5.2"),
+          "sample rate validation");
+    for (unsigned divider = 650; divider <= 65535; ++divider)
+        check(parseRate(formatRate(static_cast<std::uint16_t>(divider))) == divider, "sample rate readback round trip");
     check(validNetwork(info.network), "network validation");
     auto invalid = info.network;
     invalid.gateway = 0xc0a80101;
@@ -215,8 +219,8 @@ void transport() {
             check(client.echo(idle.get_token()), "validated echo");
             check(client.applyAdc(true, 1, idle.get_token()).range == 1 && mock.saves() == 1,
                   "readback and flash command");
-            check(client.applyAdc(false, 13000, idle.get_token()).divider == 13000 && mock.saves() == 2,
-                  "sample rate readback and flash command");
+            check(client.applyAdc(false, *parseRate(L"123"), idle.get_token()).divider == 1057 && mock.saves() == 2,
+                  "rounded sample rate readback and flash command");
         } else {
             expectFailure([&] { client.info(idle.get_token(), 250ms); });
         }

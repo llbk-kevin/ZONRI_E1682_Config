@@ -14,15 +14,18 @@ constexpr UINT changed = WM_APP + 1;
 constexpr wchar_t windowClass[] = L"E1682ConfigWindow";
 enum Control {
     adapter = 100, scope, subnet, searchPort, search, results = 106,
-    host, port, connect, status = 112, lastRead = 114, identity,
-    newIp, newPort, gateway, mask, mac, networkApply = 122, range = 125, rangeApply, rate, rateApply,
+    host, port, connect, status = 112, lastRead = 114,
+    newIp = 116, newPort, gateway, mask, mac, networkApply = 122, range = 125, rangeApply, rate, rateApply,
     progressBar = 130, progressText, scanNote, restart, restore, progressStill = 136,
+    firstDetail = 140,
     searchTitle = 200, configTitle, adapterLabel, scopeLabel, cidrLabel, searchPortLabel,
     hostLabel, portLabel, firstNetworkLabel, rangeLabel = firstNetworkLabel + 5, rateLabel,
+    firstDetailLabel = 230,
     chinese = 500, english, searchSettings, about, refreshAdapters
 };
 constexpr UINT_PTR restartCueTimer = 1;
 constexpr UINT fitColumns = WM_APP + 2;
+constexpr UINT revealFocus = WM_APP + 3;
 constexpr int baseWidth = 880, baseHeight = 568;
 
 std::wstring read(HWND control) {
@@ -45,8 +48,23 @@ public:
     ~Window() {
         DeleteObject(font_);
         DeleteObject(headingFont_);
+        DeleteObject(sectionFont_);
         DeleteObject(dirtyBrush_);
         DeleteObject(infoBrush_);
+    }
+    void fitToMonitor(bool center, bool initial = false) {
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+        GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor);
+        RECT bounds{};
+        GetWindowRect(hwnd_, &bounds);
+        if (initial) {
+            bounds = {0, 0, scale(minimum_.cx), scale(minimum_.cy)};
+            AdjustWindowRectExForDpi(&bounds, WS_OVERLAPPEDWINDOW, TRUE, 0, dpi_);
+        }
+        bounds = fitWindowToWorkArea(bounds, monitor.rcWork, center);
+        SetWindowPos(hwnd_, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+                     bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
     }
     static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
         auto self = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -90,7 +108,55 @@ private:
         HWND item = CreateWindowExW(extended, kind, text, WS_CHILD | WS_VISIBLE | styles,
                                     0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                                     GetModuleHandleW(nullptr), nullptr);
+        SetWindowSubclass(item, childProcedure, 1, reinterpret_cast<DWORD_PTR>(this));
         items_.push_back({item, std::wstring_view(kind) == L"EDIT" ? L"" : text});
+    }
+    static LRESULT CALLBACK childProcedure(HWND child, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+        auto self = reinterpret_cast<Window*>(data);
+        if (message == WM_SETFOCUS)
+            PostMessageW(self->hwnd_, revealFocus, reinterpret_cast<WPARAM>(child), 0);
+        const int id = GetDlgCtrlID(child);
+        if (id >= firstDetail && id < firstDetail + 5 && message == WM_KEYDOWN &&
+            w == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            SendMessageW(child, EM_SETSEL, 0, -1);
+            return 0;
+        }
+        if (message == WM_NCDESTROY) RemoveWindowSubclass(child, childProcedure, 1);
+        return DefSubclassProc(child, message, w, l);
+    }
+    void reveal(HWND child) {
+        if (!IsChild(hwnd_, child) || !IsWindowVisible(child)) return;
+        RECT item{}, client{};
+        GetWindowRect(child, &item);
+        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&item), 2);
+        GetClientRect(hwnd_, &client);
+        auto offset = [](int start, int end, int extent) {
+            if (start < 0) return start;
+            return end > extent ? end - extent : 0;
+        };
+        scroll_.x += offset(item.left, item.right, client.right);
+        scroll_.y += offset(item.top, item.bottom, client.bottom);
+        arrange();
+    }
+    void scrollBar(int bar, int request) {
+        SCROLLINFO info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SIF_ALL;
+        GetScrollInfo(hwnd_, bar, &info);
+        int next = info.nPos;
+        switch (request) {
+        case SB_LINEUP: next -= scale(24); break;
+        case SB_LINEDOWN: next += scale(24); break;
+        case SB_PAGEUP: next -= info.nPage; break;
+        case SB_PAGEDOWN: next += info.nPage; break;
+        case SB_TOP: next = info.nMin; break;
+        case SB_BOTTOM: next = info.nMax; break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION: next = info.nTrackPos; break;
+        default: return;
+        }
+        (bar == SB_HORZ ? scroll_.x : scroll_.y) = next;
+        arrange();
     }
     void label(int id, const wchar_t* text = L"", DWORD extra = 0) { add(id, L"STATIC", text, SS_NOPREFIX | extra); }
     void edit(int id, const wchar_t* text = L"", bool numeric = false) {
@@ -233,7 +299,7 @@ private:
         setTooltip(restart, tr(L"直接重启当前已连接的 E1682 设备 / Soft-restart the currently connected E1682 device"));
         setTooltip(restore, tr(L"选择需要恢复为出厂默认值的参数项目 / Choose individual settings to restore to factory defaults"));
         setTooltip(mac, tr(L"修改后随网络参数一起生效；未修改时保持设备当前 MAC / Applied with network settings when edited; otherwise keeps current MAC"));
-        setTooltip(rate, tr(L"有效采样率范围约 1.984–200 kS/s，应用后立即保存为上电配置 / Valid range: ~1.984–200 kS/s; saved for startup once applied"));
+        setTooltip(rate, tr(L"采样率约 1.983673–200 kS/s。目标值按整数分频取整，应用后显示实际读回值并保存为上电配置。 / About 1.983673–200 kS/s. The target is rounded to an integer divider. Apply saves the setting and displays the actual readback."));
         if (hits_.empty()) InvalidateRect(control(results), nullptr, TRUE);
         renderStatus();
         renderProgress();
@@ -302,7 +368,12 @@ private:
         label(lastRead);
         button(restart, L"软重启 / Soft restart");
         button(restore, L"恢复默认设置… / Restore defaults…");
-        label(identity);
+        const wchar_t* details[]{L"设备 ID / Device ID", L"硬件版本 / Hardware", L"固件版本 / Firmware",
+                                 L"启动次数 / Boot count", L"DIV"};
+        for (int i = 0; i < 5; ++i) {
+            label(firstDetailLabel + i, details[i]);
+            add(firstDetail + i, L"EDIT", L"—", WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE);
+        }
         const wchar_t* names[]{L"IP 地址 / IP address", L"端口 / Port", L"网关 / Gateway",
                               L"子网掩码 / Subnet mask", L"MAC 地址 / MAC address"};
         for (int i = 0; i < 5; ++i) {
@@ -326,20 +397,22 @@ private:
     }
     void fontAndLayout(UINT dpi) {
         dpi_ = dpi ? dpi : 96;
-        NONCLIENTMETRICSW metrics{};
-        metrics.cbSize = sizeof(metrics);
-        SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi_);
-        auto oldFont = font_, oldHeading = headingFont_;
-        font_ = CreateFontIndirectW(&metrics.lfMessageFont);
-        metrics.lfMessageFont.lfWeight = FW_SEMIBOLD;
-        headingFont_ = CreateFontIndirectW(&metrics.lfMessageFont);
+        auto style = messageFont(dpi_);
+        auto oldFont = font_, oldHeading = headingFont_, oldSection = sectionFont_;
+        font_ = CreateFontIndirectW(&style);
+        style.lfWeight = FW_SEMIBOLD;
+        headingFont_ = CreateFontIndirectW(&style);
+        style.lfHeight = MulDiv(style.lfHeight, 110, 100);
+        sectionFont_ = CreateFontIndirectW(&style);
         for (auto& item : items_) {
             const auto id = GetDlgCtrlID(item.handle);
-            const auto font = (id == searchTitle || id == configTitle || id == status) ? headingFont_ : font_;
+            auto font = id == status ? headingFont_ : font_;
+            if (id == searchTitle || id == configTitle) font = sectionFont_;
             SendMessageW(item.handle, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         }
         DeleteObject(oldFont);
         DeleteObject(oldHeading);
+        DeleteObject(oldSection);
         if (tooltip_) {
             SendMessageW(tooltip_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE);
             SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, scale(300));
@@ -350,21 +423,30 @@ private:
     int scale(int value) const { return MulDiv(value, dpi_, 96); }
     int logical(int pixels) const { return MulDiv(pixels, 96, dpi_); }
     void arrange() {
-        if (!font_ || !control(rateApply) || IsIconic(hwnd_)) return;
+        if (arranging_ || !font_ || !control(rateApply) || IsIconic(hwnd_)) return;
         RECT client{};
         GetClientRect(hwnd_, &client);
         if (!client.right || !client.bottom) return;
-        const int width = logical(client.right), height = logical(client.bottom);
-        constexpr int edge = 12, inset = 15, gap = 12;
-        const int x = edge + inset, right = width - x, mid = width / 2;
-        const int col = mid - inset - x, rx = right - col;
+        arranging_ = true;
+        int width = std::max(baseWidth, logical(client.right)), height = logical(client.bottom);
+        constexpr int edge = 12, inset = 15, gap = 12, sectionGap = 18, titleTop = 6;
+        const int x = edge + inset;
+        int right = width - x, mid = width / 2;
+        int col = mid - inset - x, rx = right - col;
 
         HDC dc = GetDC(hwnd_);
         auto old = SelectObject(dc, font_);
         TEXTMETRICW tm{};
         GetTextMetricsW(dc, &tm);
-        const int line = (tm.tmHeight * 96 + dpi_ - 1) / dpi_;
-        const int field = std::max(25, line + 6), btn = std::max(27, line + 8);
+        auto logicalCeiling = [&](int pixels) {
+            const int dpi = static_cast<int>(dpi_);
+            return (pixels * 96 + dpi - 1) / dpi;
+        };
+        const int line = logicalCeiling(tm.tmHeight);
+        SelectObject(dc, sectionFont_);
+        GetTextMetricsW(dc, &tm);
+        const int titleHeight = logicalCeiling(tm.tmHeight) + 3;
+        const int field = controlHeight(line);
         auto wrappedHeight = [&](int id, int available, HFONT measureFont) {
             SelectObject(dc, measureFont);
             const auto value = read(control(id));
@@ -372,7 +454,7 @@ private:
             DrawTextW(dc, value.c_str(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
             return std::max<int>(line, (r.bottom * 96 + static_cast<int>(dpi_) - 1) / static_cast<int>(dpi_));
         };
-        const int statusHeight = wrappedHeight(status, col, headingFont_);
+
         const int noteHeight = read(control(scanNote)).empty() ? 0 : wrappedHeight(scanNote, right - x, font_) + 4;
         SelectObject(dc, font_);
         int actionWidth = 0;
@@ -382,11 +464,57 @@ private:
             GetTextExtentPoint32W(dc, name, lstrlenW(name), &extent);
             actionWidth = std::max(actionWidth, logical(extent.cx) + 28);
         }
-        SelectObject(dc, headingFont_);
+        const int statusWidth = col - actionWidth - gap;
+        const int statusHeight = wrappedHeight(status, statusWidth, headingFont_);
+        const int rowPitch = field + 7;
+        const int connectionY = line + 5;
+        const int stateOffset = connectionY + field + gap;
+        const int lastReadOffset = stateOffset + statusHeight + 2;
+        const int networkApplyY = 5 * rowPitch;
+        const int detailsY = std::max({lastReadOffset + line + gap, stateOffset + 2 * field + 2 * gap,
+                                      networkApplyY + field + gap - 3 * rowPitch});
+        const int bodyHeight = detailsY + 4 * rowPitch + field;
+        HWND list = control(results);
+        RECT header{};
+        GetWindowRect(ListView_GetHeader(list), &header);
+        const int rowHeight = HIWORD(ListView_ApproximateViewRect(list, -1, -1, 5)) -
+                              HIWORD(ListView_ApproximateViewRect(list, -1, -1, 4));
+        const int listMinimum = logicalCeiling(header.bottom - header.top +
+            5 * (rowHeight > 0 ? rowHeight : scale(line + 6)) + 2 * GetSystemMetricsForDpi(SM_CYEDGE, dpi_));
+        const int filtersY = titleTop + titleHeight + 7;
+        const int controlsY = filtersY + line + 5;
+        const int searchY = controlsY + field + 8, listY = searchY + field + 8;
+        minimum_ = {baseWidth, std::max(baseHeight, listY + listMinimum + noteHeight + 10 +
+            sectionGap + titleHeight + 8 + bodyHeight + edge + inset)};
+        const DWORD oldStyle = GetWindowLongW(hwnd_, GWL_STYLE);
+        int availableWidth = client.right + ((oldStyle & WS_VSCROLL) ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_) : 0);
+        int availableHeight = client.bottom + ((oldStyle & WS_HSCROLL) ? GetSystemMetricsForDpi(SM_CYHSCROLL, dpi_) : 0);
+        bool horizontal = false, vertical = false;
+        for (int pass = 0; pass < 3; ++pass) {
+            horizontal = availableWidth - (vertical ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_) : 0) < scale(minimum_.cx);
+            vertical = availableHeight - (horizontal ? GetSystemMetricsForDpi(SM_CYHSCROLL, dpi_) : 0) < scale(minimum_.cy);
+        }
+        ShowScrollBar(hwnd_, SB_HORZ, horizontal);
+        ShowScrollBar(hwnd_, SB_VERT, vertical);
+        GetClientRect(hwnd_, &client);
+        width = std::max<int>(minimum_.cx, logical(client.right));
+        height = std::max<int>(minimum_.cy, logical(client.bottom));
+        right = width - x; mid = width / 2;
+        col = mid - inset - x; rx = right - col;
+        auto updateScroll = [&](int bar, int content, int page, LONG& position) {
+            position = std::clamp<LONG>(position, 0, std::max(0, content - page));
+            SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS, 0, content - 1,
+                            static_cast<UINT>(page), position, 0};
+            SetScrollInfo(hwnd_, bar, &info, TRUE);
+        };
+        updateScroll(SB_HORZ, scale(width), client.right, scroll_.x);
+        updateScroll(SB_VERT, scale(height), client.bottom, scroll_.y);
+        SelectObject(dc, sectionFont_);
         HDWP batch = BeginDeferWindowPos(static_cast<int>(items_.size()));
         auto place = [&](int id, int left, int top, int w, int h) {
             const auto flags = SWP_NOZORDER | SWP_NOACTIVATE;
-            const int px = scale(left), py = scale(top), cw = scale(left + w) - px, ch = scale(top + h) - py;
+            const int px = scale(left) - scroll_.x, py = scale(top) - scroll_.y;
+            const int cw = scale(left + w) - scale(left), ch = scale(top + h) - scale(top);
             if (batch) batch = DeferWindowPos(batch, control(id), nullptr, px, py, cw, ch, flags);
             else SetWindowPos(control(id), nullptr, px, py, cw, ch, flags);
         };
@@ -394,45 +522,37 @@ private:
             SIZE size{};
             const auto name = read(control(id));
             GetTextExtentPoint32W(dc, name.data(), static_cast<int>(name.size()), &size);
-            place(id, x, y, logical(size.cx) + 8, line + 3);
+            place(id, x, y, logicalCeiling(size.cx) + 8, titleHeight);
         };
 
-        const int controlsY = 29 + line + 5;
-        const int searchY = controlsY + field + 8, listY = searchY + btn + 8;
         const bool custom = selection(scope) == 2;
         constexpr int portWidth = 84, subnetWidth = 148;
         const int portX = right - portWidth, cidrX = portX - gap - subnetWidth;
         const int filtersWidth = (custom ? cidrX : portX) - gap - x;
         const int adapterWidth = (filtersWidth - gap) * 44 / 100;
         const int scopeX = x + adapterWidth + gap;
-        heading(searchTitle, 6);
-        place(adapterLabel, x, 29, adapterWidth, line);
+        heading(searchTitle, titleTop);
+        place(adapterLabel, x, filtersY, adapterWidth, line);
         place(adapter, x, controlsY, adapterWidth, 220);
-        place(scopeLabel, scopeX, 29, filtersWidth - adapterWidth - gap, line);
+        place(scopeLabel, scopeX, filtersY, filtersWidth - adapterWidth - gap, line);
         place(scope, scopeX, controlsY, filtersWidth - adapterWidth - gap, 180);
         if (custom) {
-            place(cidrLabel, cidrX, 29, subnetWidth, line);
+            place(cidrLabel, cidrX, filtersY, subnetWidth, line);
             place(subnet, cidrX, controlsY, subnetWidth, field);
         }
         ShowWindow(control(cidrLabel), custom ? SW_SHOWNOACTIVATE : SW_HIDE);
         ShowWindow(control(subnet), custom ? SW_SHOWNOACTIVATE : SW_HIDE);
-        place(searchPortLabel, portX, 29, portWidth, line);
+        place(searchPortLabel, portX, filtersY, portWidth, line);
         place(searchPort, portX, controlsY, portWidth, field);
-        place(search, x, searchY, 108, btn);
+        place(search, x, searchY, 108, field);
         const int barX = x + 108 + gap, countX = right - 224;
-        for (int id : {progressBar, progressStill}) place(id, barX, searchY + (btn - 14) / 2, countX - gap - barX, 14);
-        place(progressText, countX, searchY + (btn - line) / 2, right - countX, line);
+        for (int id : {progressBar, progressStill}) place(id, barX, searchY + (field - 14) / 2, countX - gap - barX, 14);
+        place(progressText, countX, searchY + (field - line) / 2, right - countX, line);
 
         // Anchor the settings grid to the bottom; the list receives any extra window height.
-        const int adcY = height - edge - inset - btn, dividerY = adcY - 10;
-        const int stateOffset = line + 5 + btn + 7;
-        const int lastReadOffset = stateOffset + statusHeight + 2;
-        const int maintenanceOffset = lastReadOffset + line + 8, infoOffset = maintenanceOffset + btn + 8;
-        const int rowPitch = field + 7;
-        const int cardHeight = 3 * line + 15;
-        const int bodyHeight = std::max(infoOffset + cardHeight, 5 * rowPitch + btn);
-        const int bodyY = dividerY - 10 - bodyHeight, titleY = bodyY - line - 10;
-        const int searchBottom = titleY - 10;
+        const int bodyY = height - edge - inset - bodyHeight;
+        const int titleY = bodyY - titleHeight - 8;
+        const int searchBottom = titleY - sectionGap;
         place(results, x, listY, right - x, std::max(24, searchBottom - 10 - noteHeight - listY));
         place(scanNote, x, searchBottom - noteHeight - 5, right - x, noteHeight);
         heading(configTitle, titleY);
@@ -443,48 +563,73 @@ private:
         place(portLabel, leftPort, bodyY, devicePortWidth, line);
         place(host, x, bodyY + line + 5, hostWidth, field);
         place(port, leftPort, bodyY + line + 5, devicePortWidth, field);
-        place(connect, leftPort + devicePortWidth + gap, bodyY + line + 5, actionWidth, btn);
-        place(status, x, bodyY + stateOffset, col, statusHeight);
-        place(lastRead, x, bodyY + lastReadOffset, col, line);
-        place(restart, x, bodyY + maintenanceOffset, actionWidth, btn);
-        place(restore, x + actionWidth + gap, bodyY + maintenanceOffset, actionWidth, btn);
-        infoCard_ = {scale(x), scale(bodyY + infoOffset), scale(x + col), scale(bodyY + infoOffset + cardHeight)};
-        place(identity, x + 8, bodyY + infoOffset + 6, col - 16, 3 * line + 3);
+        place(connect, leftPort + devicePortWidth + gap, bodyY + line + 5, actionWidth, field);
+        place(status, x, bodyY + stateOffset, col - actionWidth - gap, statusHeight);
+        place(lastRead, x, bodyY + lastReadOffset, col - actionWidth - gap, line);
+        place(restart, x + col - actionWidth, bodyY + stateOffset, actionWidth, field);
+        place(restore, x + col - actionWidth, bodyY + stateOffset + field + gap, actionWidth, field);
+        constexpr int detailLabelWidth = 110;
+        for (int i = 0; i < 5; ++i) {
+            const int y = bodyY + detailsY + i * rowPitch;
+            place(firstDetailLabel + i, x, y + (field - line) / 2, detailLabelWidth - 4, line);
+            place(firstDetail + i, x + detailLabelWidth, y, col - detailLabelWidth, field);
+        }
 
-        constexpr int labelWidth = 110;
+        SelectObject(dc, font_);
+        int labelWidth = 110;
+        for (const auto* caption : {L"IP 地址", L"端口", L"网关", L"子网掩码", L"MAC 地址", L"输入量程",
+                                   L"采样率（kS/s）", L"IP address", L"Port", L"Gateway", L"Subnet mask",
+                                   L"MAC address", L"Input range", L"Sample rate (kS/s)"}) {
+            SIZE extent{};
+            GetTextExtentPoint32W(dc, caption, lstrlenW(caption), &extent);
+            labelWidth = std::max(labelWidth, logicalCeiling(extent.cx) + gap);
+        }
         for (int i = 0; i < 5; ++i) {
             const int y = bodyY + i * rowPitch;
             place(firstNetworkLabel + i, rx, y + (field - line) / 2, labelWidth - 4, line);
             place(newIp + i, rx + labelWidth, y, col - labelWidth, field);
         }
-        place(networkApply, rx + labelWidth, bodyY + 5 * rowPitch, col - labelWidth, btn);
-        constexpr int applyWidth = 76, rateLabelWidth = 126;
-        place(rangeLabel, x, adcY + (btn - line) / 2, labelWidth, line);
-        place(range, x + labelWidth, adcY + 1, col - labelWidth - gap - applyWidth, 140);
-        place(rangeApply, x + col - applyWidth, adcY, applyWidth, btn);
-        place(rateLabel, rx, adcY + (btn - line) / 2, rateLabelWidth, line);
-        place(rate, rx + rateLabelWidth, adcY + (btn - field) / 2, col - rateLabelWidth - gap - applyWidth, field);
-        place(rateApply, right - applyWidth, adcY, applyWidth, btn);
+        place(networkApply, rx + labelWidth, bodyY + networkApplyY, col - labelWidth, field);
+        constexpr int applyWidth = 76;
+        const int rangeY = bodyY + detailsY + 3 * rowPitch, rateY = rangeY + rowPitch;
+        const int adcX = rx + labelWidth, applyX = right - applyWidth;
+        const int adcWidth = applyX - gap - adcX;
+        place(range, adcX, rangeY, adcWidth, 140);
+        place(rangeLabel, rx, rangeY + (field - line) / 2, labelWidth, line);
+        place(rateLabel, rx, rateY + (field - line) / 2, labelWidth, line);
+        place(rate, adcX, rateY, adcWidth, field);
+        place(rateApply, applyX, rateY, applyWidth, field);
 
         SelectObject(dc, old);
         ReleaseDC(hwnd_, dc);
-        frames_[0] = {scale(edge), scale(6 + line / 2), scale(width - edge), scale(searchBottom)};
-        frames_[1] = {scale(edge), scale(titleY + line / 2), scale(width - edge), scale(height - edge)};
-        middleX_ = scale(mid);
-        dividerY_ = scale(dividerY);
+        frames_[0] = {scale(edge), scale(titleTop + titleHeight / 2), scale(width - edge), scale(searchBottom)};
+        frames_[1] = {scale(edge), scale(titleY + titleHeight / 2), scale(width - edge), scale(height - edge)};
+        for (auto& frame : frames_) OffsetRect(&frame, -scroll_.x, -scroll_.y);
+        middleX_ = scale(mid) - scroll_.x;
         if (batch) EndDeferWindowPos(batch);
         // A drop-down list chooses its closed height after it receives its font and bounds.
         RECT closed{};
         GetWindowRect(control(scope), &closed);
         MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&closed), 2);
         auto alignFilter = [&](int id, int left, int w) {
-            SetWindowPos(control(id), nullptr, scale(left), closed.top, scale(left + w) - scale(left),
+            SetWindowPos(control(id), nullptr, scale(left) - scroll_.x, closed.top, scale(left + w) - scale(left),
                          closed.bottom - closed.top, SWP_NOZORDER | SWP_NOACTIVATE);
         };
         alignFilter(searchPort, portX, portWidth);
         if (custom) alignFilter(subnet, cidrX, subnetWidth);
+        const HWND rangeBox = control(range);
+        GetWindowRect(rangeBox, &closed);
+        const int rowHeightPixels = scale(rangeY + field) - scale(rangeY);
+        const auto selectionHeight = SendMessageW(rangeBox, CB_GETITEMHEIGHT, -1, 0);
+        const int adjustment = rowHeightPixels - (closed.bottom - closed.top);
+        if (adjustment && selectionHeight != CB_ERR)
+            SendMessageW(rangeBox, CB_SETITEMHEIGHT, -1, std::max<LRESULT>(1, selectionHeight + adjustment));
+        GetWindowRect(rangeBox, &closed);
+        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&closed), 2);
+        alignFilter(rangeApply, applyX, applyWidth);
         resizeColumns();
         PostMessageW(hwnd_, fitColumns, 0, 0);
+        arranging_ = false;
         RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
     void paintSections(HDC dc) const {
@@ -502,9 +647,7 @@ private:
             }
             const auto& lower = frames_[1];
             RECT vertical{middleX_, lower.top + scale(9), middleX_ + 1, lower.bottom - scale(4)};
-            RECT horizontal{lower.left + 1, dividerY_, lower.right - 1, dividerY_ + 1};
             FillRect(dc, &vertical, brush);
-            FillRect(dc, &horizontal, brush);
             return;
         }
         HPEN borderPen = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_3DSHADOW));
@@ -525,13 +668,6 @@ private:
         SelectObject(dc, dividerPen);
         MoveToEx(dc, middleX_, lower.top + scale(10), nullptr);
         LineTo(dc, middleX_, lower.bottom - scale(10));
-        MoveToEx(dc, lower.left + scale(10), dividerY_, nullptr);
-        LineTo(dc, lower.right - scale(10), dividerY_);
-        if (infoCard_.right > infoCard_.left && infoCard_.bottom > infoCard_.top) {
-            SelectObject(dc, infoBrush_);
-            const int cardRadius = scale(4);
-            RoundRect(dc, infoCard_.left, infoCard_.top, infoCard_.right, infoCard_.bottom, cardRadius, cardRadius);
-        }
         SelectObject(dc, oldBrush);
         SelectObject(dc, oldPen);
         DeleteObject(borderPen);
@@ -613,11 +749,17 @@ private:
         const Info empty{};
         const auto& info = current_ ? *current_ : empty;
         set(lastRead, tr(L"最后回读 / Last read") + L"  " + (current_ ? readTime_ : L"—"));
-        set(identity, tr(L"设备 ID / Device ID") + L"  " + value(info.id) + L"\r\n" +
-            tr(L"硬件 / Hardware") + L"  " + value(info.hardware) + L"     " + tr(L"固件 / Firmware") +
-            L"  " + value(info.firmware) + L"\r\n" + tr(L"启动次数 / Boot count") + L"  " +
-            (current_ ? std::to_wstring(info.boot) : L"—") + L"     DIV  " +
-            (current_ ? std::to_wstring(info.divider) : L"—"));
+        const std::wstring values[]{value(info.id), value(info.hardware), value(info.firmware),
+            current_ ? std::to_wstring(info.boot) : L"—", current_ ? std::to_wstring(info.divider) : L"—"};
+        for (int i = 0; i < 5; ++i) {
+            const auto field = control(firstDetail + i);
+            if (read(field) == values[i]) continue;
+            DWORD start{}, end{};
+            SendMessageW(field, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+            SetWindowTextW(field, values[i].c_str());
+            const auto length = static_cast<DWORD>(values[i].size());
+            SendMessageW(field, EM_SETSEL, std::min(start, length), std::min(end, length));
+        }
     }
     void renderInfo(const Info& info) {
         const auto& net = pending_ ? *pending_ : info.network;
@@ -993,6 +1135,44 @@ private:
         case WM_CREATE: create(); return 0;
         case WM_COMMAND: action(LOWORD(wparam), HIWORD(wparam)); return 0;
         case WM_SIZE: arrange(); return 0;
+        case WM_WINDOWPOSCHANGING: {
+            auto& position = *reinterpret_cast<WINDOWPOS*>(lparam);
+            if (!font_ || IsIconic(hwnd_) || IsZoomed(hwnd_)) break;
+            RECT current{}; GetWindowRect(hwnd_, &current);
+            const LONG x = position.flags & SWP_NOMOVE ? current.left : position.x;
+            const LONG y = position.flags & SWP_NOMOVE ? current.top : position.y;
+            const LONG width = position.flags & SWP_NOSIZE ? current.right-current.left : position.cx;
+            const LONG height = position.flags & SWP_NOSIZE ? current.bottom-current.top : position.cy;
+            RECT requested{x,y,x+width,y+height};
+            MONITORINFO monitor{}; monitor.cbSize=sizeof(monitor);
+            GetMonitorInfoW(MonitorFromRect(&requested,MONITOR_DEFAULTTONEAREST), &monitor);
+            const auto fitted = fitWindowToWorkArea(requested,monitor.rcWork,false);
+            if (fitted.left!=x || fitted.top!=y) position.flags &= ~SWP_NOMOVE;
+            if (fitted.right-fitted.left!=width || fitted.bottom-fitted.top!=height) position.flags &= ~SWP_NOSIZE;
+            position.x=fitted.left; position.y=fitted.top;
+            position.cx=fitted.right-fitted.left; position.cy=fitted.bottom-fitted.top;
+            break;
+        }
+        case revealFocus: reveal(reinterpret_cast<HWND>(wparam)); return 0;
+        case WM_HSCROLL: scrollBar(SB_HORZ, LOWORD(wparam)); return 0;
+        case WM_VSCROLL: scrollBar(SB_VERT, LOWORD(wparam)); return 0;
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL: {
+            const bool horizontal = message == WM_MOUSEHWHEEL || (GET_KEYSTATE_WPARAM(wparam) & MK_SHIFT);
+            auto& remainder = horizontal ? wheelX_ : wheelY_;
+            remainder += GET_WHEEL_DELTA_WPARAM(wparam);
+            UINT lines = 3;
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+            const int steps = remainder / WHEEL_DELTA;
+            remainder %= WHEEL_DELTA;
+            if (!steps || !lines) return 0;
+            RECT client{}; GetClientRect(hwnd_, &client);
+            const int amount = lines == WHEEL_PAGESCROLL ? (horizontal ? client.right : client.bottom) : scale(24) * lines;
+            (horizontal ? scroll_.x : scroll_.y) += (message == WM_MOUSEHWHEEL ? steps : -steps) * amount;
+            arrange();
+            return 0;
+        }
+        case WM_DISPLAYCHANGE: fitToMonitor(false); arrange(); return 0;
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(hwnd_, &paint);
@@ -1012,6 +1192,8 @@ private:
             }
             return 0;
         case WM_SETTINGCHANGE:
+            if (wparam == SPI_SETWORKAREA) { fitToMonitor(false); arrange(); }
+            [[fallthrough]];
         case WM_THEMECHANGED:
             updateRestartCue(true);
             return DefWindowProcW(hwnd_, message, wparam, lparam);
@@ -1030,7 +1212,7 @@ private:
             if (highContrast()) return DefWindowProcW(hwnd_, message, wparam, lparam);
             auto dc = reinterpret_cast<HDC>(wparam);
             const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lparam));
-            if (id == identity) {
+            if (id >= firstDetail && id < firstDetail + 5) {
                 SetBkColor(dc, RGB(246, 248, 250));
                 SetTextColor(dc, RGB(52, 62, 74));
                 return reinterpret_cast<LRESULT>(infoBrush_);
@@ -1058,13 +1240,21 @@ private:
         }
         case WM_GETMINMAXINFO: {
             auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-            RECT rect{0, 0, scale(baseWidth), scale(baseHeight)};
+            RECT rect{0, 0, scale(320), scale(240)};
             AdjustWindowRectExForDpi(&rect, WS_OVERLAPPEDWINDOW, TRUE, 0, dpi_);
-            info->ptMinTrackSize = {rect.right - rect.left, rect.bottom - rect.top};
+            MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+            GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor);
+            info->ptMinTrackSize = {std::min(rect.right - rect.left, monitor.rcWork.right - monitor.rcWork.left),
+                                    std::min(rect.bottom - rect.top, monitor.rcWork.bottom - monitor.rcWork.top)};
             return 0;
         }
         case WM_DPICHANGED: {
-            const auto& bounds = *reinterpret_cast<RECT*>(lparam);
+            auto bounds = *reinterpret_cast<RECT*>(lparam);
+            MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+            GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &monitor);
+            bounds = fitWindowToWorkArea(bounds, monitor.rcWork, false);
             fontAndLayout(HIWORD(wparam));
             SetWindowPos(hwnd_, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
                          bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1132,15 +1322,20 @@ private:
             return 0;
         }
         case WM_DESTROY: KillTimer(hwnd_, restartCueTimer); session_.reset(); PostQuitMessage(0); return 0;
-        default: return DefWindowProcW(hwnd_, message, wparam, lparam);
+        default: break;
         }
+        return DefWindowProcW(hwnd_, message, wparam, lparam);
     }
     HWND hwnd_{}, tooltip_{};
-    HFONT font_{}, headingFont_{};
+    HFONT font_{}, headingFont_{}, sectionFont_{};
     HBRUSH dirtyBrush_{}, infoBrush_{};
-    RECT frames_[2]{}, infoCard_{};
-    int middleX_{}, dividerY_{}, editing_{};
+    RECT frames_[2]{};
+    int middleX_{}, editing_{};
     UINT dpi_{96};
+    SIZE minimum_{baseWidth, baseHeight};
+    POINT scroll_{};
+    int wheelX_{}, wheelY_{};
+    bool arranging_{};
     bool elevated_{}, english_{}, scanning_{}, stopping_{}, filling_{}, statusError_{};
     AddressService* service_{};
     ScanSettings scanSettings_{};
@@ -1160,6 +1355,16 @@ private:
 };
 }
 
+RECT e1682::fitWindowToWorkArea(RECT window, RECT work, bool center) {
+    const LONG width = std::min(window.right - window.left, work.right - work.left);
+    const LONG height = std::min(window.bottom - window.top, work.bottom - work.top);
+    const LONG x = center ? work.left + (work.right - work.left - width) / 2 :
+                           std::clamp(window.left, work.left, work.right - width);
+    const LONG y = center ? work.top + (work.bottom - work.top - height) / 2 :
+                           std::clamp(window.top, work.top, work.bottom - height);
+    return {x, y, x + width, y + height};
+}
+
 int e1682::runWindow(HINSTANCE instance, int show, bool elevated, AddressService* service, AboutActions& update) {
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_LINK_CLASS | ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
@@ -1177,11 +1382,17 @@ int e1682::runWindow(HINSTANCE instance, int show, bool elevated, AddressService
     Window window(elevated, service, update);
     RECT rect{0, 0, MulDiv(baseWidth, dpi, 96), MulDiv(baseHeight, dpi, 96)};
     AdjustWindowRectExForDpi(&rect, WS_OVERLAPPEDWINDOW, TRUE, 0, dpi);
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+    GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &monitor);
     HWND hwnd = CreateWindowExW(0, windowClass,
         L"E1682 配置工具",
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, monitor.rcWork.left, monitor.rcWork.top, rect.right - rect.left,
         rect.bottom - rect.top, nullptr, nullptr, instance, &window);
     if (!hwnd) return 1;
+    window.fitToMonitor(true, true);
     ShowWindow(hwnd, show);
     MSG message{};
     int result;

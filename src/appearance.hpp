@@ -1,9 +1,17 @@
 #pragma once
 #include <windows.h>
 #include <commctrl.h>
+#include <algorithm>
 #include "dialogs.h"
 
 namespace e1682 {
+inline int controlHeight(int lineHeight) { return std::max(25, lineHeight + 6); }
+inline LOGFONTW messageFont(UINT dpi) {
+    NONCLIENTMETRICSW metrics{};
+    metrics.cbSize = sizeof(metrics);
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi);
+    return metrics.lfMessageFont;
+}
 inline HICON appIcon(int pixels) {
     return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_E1682),
                                         IMAGE_ICON, pixels, pixels, LR_SHARED));
