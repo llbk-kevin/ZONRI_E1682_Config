@@ -197,8 +197,23 @@ void checkLayout(HWND w, HWND list, int dpi) {
     check(r(122).left==first.left && r(122).right==first.right, "network apply alignment");
     check(r(107).top==r(108).top && std::abs((r(109).right-r(107).left) -
           (first.right-r(208).left))<=2, "unequal connection and settings columns");
-    check(r(125).right < r(126).left && r(126).right==r(109).right && r(128).right==first.right &&
-          r(126).top==r(128).top && r(127).right<r(128).left, "sampling grid");
+    const int buttonGap = MulDiv(12,dpi,96);
+    check(std::abs(r(133).top-r(109).bottom-buttonGap)<=1 &&
+          std::abs(r(134).top-r(133).bottom-buttonGap)<=1, "maintenance buttons evenly spaced");
+    check(r(125).top>r(122).bottom && r(127).top>r(125).bottom &&
+          r(125).left==first.left && r(127).left==first.left &&
+          r(125).right==r(127).right && r(125).right<r(126).left &&
+          r(126).left==r(128).left && r(128).right==first.right, "sampling grid under network");
+    check(r(125).top==r(126).top && r(125).bottom==r(126).bottom &&
+          r(127).top==r(128).top && r(127).bottom==r(128).bottom &&
+          r(127).bottom-r(127).top==r(125).bottom-r(125).top, "sampling controls share closed combo height");
+    check(ListView_GetCountPerPage(list)>=5 && r(201).top-r(106).bottom>=MulDiv(27,dpi,96), "five rows and section spacing");
+    LOGFONTW title{}, body{};
+    GetObjectW(reinterpret_cast<HFONT>(SendDlgItemMessageW(w,200,WM_GETFONT,0,0)),sizeof(title),&title);
+    GetObjectW(reinterpret_cast<HFONT>(SendDlgItemMessageW(w,202,WM_GETFONT,0,0)),sizeof(body),&body);
+    check(std::abs(title.lfHeight)>std::abs(body.lfHeight) && title.lfWeight>=FW_SEMIBOLD &&
+          SendDlgItemMessageW(w,200,WM_GETFONT,0,0)==SendDlgItemMessageW(w,201,WM_GETFONT,0,0),
+          "section title font");
     auto box = GetDlgItem(w,101);
     SendMessageW(box, CB_SETCURSEL, 2, 0);
     SendMessageW(w, WM_COMMAND, MAKEWPARAM(101,CBN_SELCHANGE), reinterpret_cast<LPARAM>(box));
