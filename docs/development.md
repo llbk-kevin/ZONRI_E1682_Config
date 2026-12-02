@@ -13,7 +13,9 @@ cmake --build build --target portable
 
 `portable` 目标自动构建并安装当前程序，安装成功后清理 `dist/` 根目录中本工具的旧版本 EXE，重复打包只保留当前版本。需要安装到其他目录时，使用 `cmake --install build --prefix <目录>`。该入口同样使用版本化文件名并清理本工具的旧 EXE。
 
-主程序使用 Win32、Winsock、IP Helper 和 WinHTTP。主窗口在启动用户的进程中运行，授权后由同一 EXE 的后台进程管理临时 IPv4 地址。
+主程序使用 Win32、Winsock、IP Helper 和 WinHTTP。无论主进程是否已提权，资源由同一 EXE 的隐藏助手管理。助手管理临时 IPv4、NDIS/ETW ARP 抓包和临时邻居映射。ETW 与 TDH 函数按需加载，抓包使用系统 netsh，保持单文件部署。活动静态映射每三秒续租，十秒未续租由助手终止相应连接并清理。恢复记录位于本机 `HKLM\SOFTWARE\E1682Config\NativeRecovery`。记录与资源逐项匹配，下次授权启动会核对并清理上次的遗留状态。
+
+早期版本的“跨网段”按钮曾打开第二个管理员窗口。提交 `6341b7e` 删除了该入口，本次将仍在使用的隐藏 IPv4 助手统一为网络助手。`--standard-user` 继续用于自动化权限回退。NDIS 事件字段参考微软 [etl2pcapng](https://github.com/microsoft/etl2pcapng) 的格式说明。
 
 ## 自动测试
 
@@ -30,15 +32,15 @@ try { .\build\window_tests.exe } finally { Remove-Item Env:E1682_SCREENSHOTS }
 
 ## 实机测试
 
-以下脚本使用 Windows PowerShell 5.1 和 Win32 消息。默认读取 `dist/` 中唯一的 `E1682Config-v<版本号>.exe`，也可用 `-Exe <路径>` 指定其他构建。开始前将连接板卡的 WLAN 或以太网设为应用内的首选网卡。默认实机地址为 `192.168.0.22:6000`。
+以下脚本使用 Windows PowerShell 5.1 和 Win32 消息。默认读取 `dist/` 中唯一的 `E1682Config-v<版本号>.exe`，也可用 `-Exe <路径>` 指定其他构建。开始前将连接板卡的 WLAN 或以太网设为应用内的首选网卡。使用 `-DeviceIp` 传入本次读回的设备地址。
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/ui_smoke.ps1
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/scan_benchmark.ps1 -Rounds 5
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/ui_smoke.ps1 -DeviceIp 192.168.0.23
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/scan_benchmark.ps1 -Rounds 5 -DeviceIp 192.168.0.23
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/startup_access.ps1 -Expected Standard
 ```
 
-`ui_smoke.ps1 -AlternateIp 192.168.0.23` 会实际改变设备地址、重启、核验搜索结果并恢复。脚本显示测试窗口，采样“重启生效”的边框颜色，覆盖写入、断开后重新连接和重启完成。手动连接和改址重连后各搜索一次当前 `/24`，核对已连接板卡在结果列表中只出现一次。选用同一网段的空闲地址。`device_tests.exe --hardware` 会短暂改变板卡量程、采样率和服务端口，结束后恢复并核对上电值与运行值。`device_tests.exe --check-update` 会实际匿名查询 GitHub。
+`ui_smoke.ps1 -DeviceIp <当前 IP> -AlternateIp <备用 IP>` 会实际改变设备地址、重启、核验搜索结果并恢复。脚本显示测试窗口，采样“重启生效”的边框颜色，覆盖写入、断开后重新连接和重启完成。手动连接和改址重连后各搜索一次当前 `/24`，核对已连接板卡在结果列表中只出现一次。选用同一网段的空闲地址。`device_tests.exe --hardware <设备 IP> [端口]` 会短暂改变板卡量程、采样率和服务端口，结束后恢复并核对上电值与运行值。`device_tests.exe --check-update` 会实际匿名查询 GitHub。
 
 在板卡当前量程为 ±10 V 时，可为 `ui_smoke.ps1` 加上 `-VerifyRangeRestore` 验证单项恢复。若板卡当前使用其他地址，通过 `-DeviceIp` 指定原地址，`-AlternateIp` 指定测试期间暂用的空闲地址。
 
@@ -49,6 +51,14 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/ui_capture.p
 ```
 
 将启动权限脚本的参数改为 `-Expected Granted` 或 `-Expected Declined`，按对应选择处理 Windows UAC 提示。脚本分别核对完整扫描、部分扫描、跳过原因和原网卡地址。自动化基准使用 `--standard-user` 启动应用，只测试板卡所在的单个网段。
+
+临时地址自检使用 `device_tests.exe --alias <网卡源 IPv4>`。跨段实机测试使用 `device_tests.exe --cross-hardware <设备 IP> <空闲目标 IP> <网卡源 IPv4>`。两项均在授权的命令行中运行。原生发现模拟测试通过 `ctest --test-dir build -R native_` 运行，覆盖不同链路格式、五张板卡、错误应答、身份核验、取消与权限回退。
+
+## 原生同 IP 发现的验收范围
+
+Windows 10 Enterprise LTSC 2021 21H2（19044.1620）和 Realtek 8852BE WLAN 覆盖两张真实 E1682、同 IP 分行、指定 MAC 改址重启、捕获被占用、取消和异常退出回收。以太网和 802.11 帧解析均有自动测试。Windows 10 1607 LTSC、1809 LTSC、Windows 11 与有线网卡实机仍待验收。
+
+只在搜索范围包含 192.168.1.250 时启动补查。先发布普通 TCP 命中，补查最多核验八个 MAC，每个 MAC 的 TCP 核验受三秒预算约束，整个补查有三十秒取消期限。候选在所选网卡上主动解析，并通过 A452 和 A3D1 确认。抓包只保留截取的 ARP 数据，使用 2 MiB 本机环形文件，解析后删除。跨路由目标继续使用 TCP 发现。[Windows 网络跟踪说明](https://learn.microsoft.com/en-us/windows/win32/ndf/using-netsh-to-manage-traces) · [Windows 邻居解析 API](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-resolveipnetentry2)
 
 ## v0.3.0 WLAN 基准
 
