@@ -119,7 +119,7 @@ try {
         Wait-Until { [E1682Smoke]::Read($dialog,635) -ne '' } 'Restore initialization'
         Start-Sleep -Milliseconds 180
         [E1682Capture]::Save($dialog,(Join-Path $folder 'restore-zh.png'))
-        [E1682Smoke]::Click($dialog,2)
+        [void][E1682Smoke]::PostMessage($dialog,0x0112,[IntPtr]0xF060,[IntPtr]::Zero)
         Wait-Until { [E1682Smoke]::Dialog($app.Id,635).ToInt64() -eq 0 } 'Restore did not close'
     }
     Click 503

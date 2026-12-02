@@ -489,7 +489,8 @@ void exerciseScan(HWND owner, bool english = false, int dpi = 0) {
     tester.join();
     check(passed && ok && settings.concurrency == 24 && settings.intervalMs == 30, "scan dialog save");
 }
-void exerciseRestore(HWND owner, bool english, bool apply, int dpi = 0) {
+enum class RestoreExit { close, escape, apply };
+void exerciseRestore(HWND owner, bool english, RestoreExit exit, int dpi = 0) {
     std::atomic<bool> passed{};
     std::jthread tester([&]{
         HWND dlg{};
@@ -527,20 +528,41 @@ void exerciseRestore(HWND owner, bool english, bool apply, int dpi = 0) {
             check(selected()==16 && IsWindowEnabled(GetDlgItem(dlg,IDOK)) &&
                   text(dlg,IDOK)==(english?L"Restore selected (1)":L"恢复所选 (1)"),"single restore");
             click(IDC_SELECT_ALL);
-            checkDialogButtons(dlg,dpi ? dpi : GetDpiForWindow(dlg),{IDC_SELECT_ALL,IDOK,IDCANCEL});
+            const auto layoutDpi = dpi ? dpi : GetDpiForWindow(dlg);
+            checkDialogButtons(dlg,layoutDpi,{IDC_SELECT_ALL,IDOK});
+            const auto selectAll = bounds(GetDlgItem(dlg,IDC_SELECT_ALL));
+            const auto restore = bounds(GetDlgItem(dlg,IDOK));
+            const int gap = MulDiv(8,layoutDpi,96);
+            check(!GetDlgItem(dlg,IDCANCEL) &&
+                  selectAll.left == bounds(GetDlgItem(dlg,IDC_FIRST_FIELD)).left &&
+                  restore.right == bounds(GetDlgItem(dlg,targets[0])).right &&
+                  restore.right-restore.left == selectAll.right-selectAll.left &&
+                  restore.top == selectAll.top && restore.bottom == selectAll.bottom &&
+                  restore.left-selectAll.right >= gap && restore.left-selectAll.right <= gap+1,
+                  "equal restore buttons span the list");
             check(selected()==127 && text(dlg,IDC_SELECT_ALL)==(english?L"Clear all":L"取消全选") &&
                   text(dlg,IDOK)==(english?L"Restore selected (7)":L"恢复所选 (7)"),"partial to all");
             click(IDC_SELECT_ALL);
             check(selected()==0 && !IsWindowEnabled(GetDlgItem(dlg,IDOK)) &&
                   text(dlg,IDOK)==(english?L"Restore selected":L"恢复所选"),"all to none");
             click(IDC_SELECT_ALL);
+            check(selected()==127, "restore selection before closing");
+            if (exit == RestoreExit::apply) click(IDOK);
+            else if (exit == RestoreExit::close) PostMessageW(dlg, WM_SYSCOMMAND, SC_CLOSE, 0);
+            else {
+                const auto field = GetDlgItem(dlg,IDC_FIRST_FIELD);
+                SendMessageW(dlg, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(field), TRUE);
+                PostMessageW(field, WM_KEYDOWN, VK_ESCAPE, 1);
+                PostMessageW(field, WM_KEYUP, VK_ESCAPE, 0xc0000001);
+            }
+            wait([&]{ return !IsWindow(dlg); }, "restore dialog did not close");
             passed=true;
         } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';}
-        if(dlg) command(dlg,passed && apply?IDOK:IDCANCEL);
+        if(dlg && !passed) PostMessageW(dlg,WM_CLOSE,0,0);
     });
     const auto result=restoreDialog(owner,english);
     tester.join();
-    check(passed && result==(apply?127:0),"restore result or cancellation");
+    check(passed && result==(exit==RestoreExit::apply ? 127 : 0),"restore result or cancellation");
 }
 
 }
@@ -574,12 +596,13 @@ int main() {
         HWND owner=CreateWindowExW(0,L"STATIC",L"",WS_OVERLAPPEDWINDOW,100,100,760,500,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
         check(owner!=nullptr,"restore fixture window");
         exerciseScan(owner);
-        exerciseRestore(owner,false,false);
+        exerciseRestore(owner,false,RestoreExit::close);
         MONITORINFO info{};
         info.cbSize=sizeof(info);
         GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&info);
         SetWindowPos(owner,nullptr,info.rcWork.right-50,info.rcWork.bottom-50,300,170,SWP_NOZORDER|SWP_NOACTIVATE);
-        exerciseRestore(owner,true,true);
+        exerciseRestore(owner,true,RestoreExit::apply);
+        exerciseRestore(owner,true,RestoreExit::escape);
         if (screenshots) {
             // Exercise the owner monitor that Windows chose for each physical display.
             std::vector<RECT> workAreas;
@@ -592,12 +615,12 @@ int main() {
             },reinterpret_cast<LPARAM>(&workAreas));
             for(const auto& work:workAreas) {
                 SetWindowPos(owner,nullptr,work.left-70,work.top+40,340,180,SWP_NOZORDER|SWP_NOACTIVATE);
-                exerciseRestore(owner,false,false);
+                exerciseRestore(owner,false,RestoreExit::close);
             }
             SetWindowPos(owner,nullptr,info.rcWork.left+100,info.rcWork.top+90,800,550,SWP_NOZORDER|SWP_NOACTIVATE);
             for (auto dpi : {96,120,144}) {
                 for (auto en : {false,true}) {
-                    exerciseRestore(owner,en,false,dpi);
+                    exerciseRestore(owner,en,RestoreExit::close,dpi);
                     exerciseScan(owner,en,dpi);
                 }
             }

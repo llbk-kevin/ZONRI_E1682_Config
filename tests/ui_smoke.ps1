@@ -141,7 +141,7 @@ try {
         [E1682Smoke]::Click($dlg,1)
         Wait-Until { (Text 112) -eq 'Selected settings restored' } 'Selected range was not restored'
     } else {
-        [E1682Smoke]::Click($dlg,2)
+        [void][E1682Smoke]::PostMessage($dlg,0x0112,[IntPtr]0xF060,[IntPtr]::Zero)
     }
     Wait-Until { [E1682Smoke]::Dialog($app.Id,620) -eq [IntPtr]::Zero } 'Restore dialog did not close'
     if ($AlternateIp) {

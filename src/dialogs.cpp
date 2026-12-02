@@ -213,10 +213,11 @@ void layoutRestore(HWND hwnd, Dialog& d) {
     const int rowHeight = metrics.line + metrics.scale(4);
     const int firstRow = margin + metrics.line + metrics.scale(7);
     const int buttonY = firstRow + 7 * (rowHeight + rowGap) + metrics.scale(8);
-    const int selectWidth = metrics.buttonWidth({L"全选", L"取消全选", L"Select all", L"Clear all"});
-    const int primaryWidth = metrics.buttonWidth({L"恢复所选 (7)", L"Restore selected (7)"});
-    const int cancelWidth = metrics.buttonWidth({L"取消", L"Cancel"});
-    const int width = std::max(metrics.scale(360), 2 * margin + selectWidth + primaryWidth + cancelWidth + metrics.scale(24));
+    const int minimumButton = metrics.buttonWidth({L"全选", L"取消全选", L"Select all", L"Clear all",
+                                                    L"恢复所选 (7)", L"Restore selected (7)"});
+    const int buttonGap = metrics.scale(8);
+    const int width = std::max(metrics.scale(360), 2 * (margin + minimumButton) + buttonGap);
+    const int buttonWidth = (width - 2 * margin - buttonGap) / 2;
     const int secondColumn = width * 47 / 100, columnGap = metrics.scale(8);
     const int firstWidth = secondColumn - margin - columnGap, secondWidth = width - secondColumn - margin;
     placeDialogControl(hwnd, IDC_LABEL1, margin, margin, firstWidth, metrics.line);
@@ -227,7 +228,8 @@ void layoutRestore(HWND hwnd, Dialog& d) {
         placeDialogControl(hwnd, IDC_FIRST_FIELD + i, margin, y, firstWidth, rowHeight);
         placeDialogControl(hwnd, values[i], secondColumn, y, secondWidth, rowHeight);
     }
-    layoutFooterButtons(hwnd, metrics, width, buttonY, IDC_SELECT_ALL, selectWidth, IDCANCEL, cancelWidth, primaryWidth);
+    placeDialogControl(hwnd, IDC_SELECT_ALL, margin, buttonY, buttonWidth, metrics.buttonHeight);
+    placeDialogControl(hwnd, IDOK, width - margin - buttonWidth, buttonY, buttonWidth, metrics.buttonHeight);
     RECT outer{0, 0, width, buttonY + metrics.buttonHeight + margin};
     AdjustWindowRectExForDpi(&outer, GetWindowLongW(hwnd, GWL_STYLE), FALSE,
                             GetWindowLongW(hwnd, GWL_EXSTYLE), d.dpi);
@@ -265,7 +267,6 @@ INT_PTR CALLBACK restoreProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
         for (int i = 0; i < 7; ++i) caption(hwnd, IDC_FIRST_FIELD+i, names[i]);
         caption(hwnd, IDC_RANGE_TARGET, L"±10 V");
         caption(hwnd, IDC_MAC_TARGET, d->tr(L"设备预存 MAC", L"Device's stored MAC"));
-        caption(hwnd, IDCANCEL, d->tr(L"取消", L"Cancel"));
         layoutRestore(hwnd, *d);
         restoreSelection(hwnd, *d);
         return TRUE;
@@ -280,6 +281,10 @@ INT_PTR CALLBACK restoreProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
         return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_BTNFACE));
     }
     if (msg == WM_DESTROY) { DeleteObject(d->nameFont); DeleteObject(d->bodyFont); }
+    if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
+        EndDialog(hwnd, IDCANCEL);
+        return TRUE;
+    }
     if (msg == WM_COMMAND) {
         if (LOWORD(w) == IDC_SELECT_ALL && HIWORD(w) == BN_CLICKED) {
             const UINT state = d->fields == 0x7f ? BST_UNCHECKED : BST_CHECKED;
@@ -291,8 +296,8 @@ INT_PTR CALLBACK restoreProc(HWND hwnd, UINT msg, WPARAM w, LPARAM param) {
             restoreSelection(hwnd, *d);
             return TRUE;
         }
-        if ((LOWORD(w) == IDOK && d->fields) || LOWORD(w) == IDCANCEL) {
-            EndDialog(hwnd, LOWORD(w));
+        if (LOWORD(w) == IDOK && d->fields) {
+            EndDialog(hwnd, IDOK);
             return TRUE;
         }
     }
