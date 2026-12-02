@@ -1,6 +1,7 @@
 param(
     [int]$Rounds = 5,
-    [string]$DeviceIp = '192.168.0.22',
+    [Parameter(Mandatory=$true)]
+    [string]$DeviceIp,
     [string]$Exe
 )
 $ErrorActionPreference='Stop'

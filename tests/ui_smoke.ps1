@@ -1,5 +1,6 @@
 param(
-    [string]$DeviceIp = '192.168.0.22',
+    [Parameter(Mandatory=$true)]
+    [string]$DeviceIp,
     [string]$AlternateIp,
     [switch]$VerifyRangeRestore,
     [switch]$RequestElevation,

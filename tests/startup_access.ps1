@@ -28,7 +28,8 @@ try {
     $note = Text 132
     if ($Expected -eq 'Granted') {
         if ($count -notmatch '508 / 508' -or $note) {throw "Elevated scan: $count / $note"}
-    } elseif ($count -notmatch '254 / 508' -or $note -notmatch '192.168.1.0/24.*administrator') {
+    } elseif ($count -notmatch '254 / 508' -or $note -notmatch '192.168.1.0/24.*administrator' -or
+        $note -notmatch 'Native discovery unavailable; used TCP search') {
         throw "Partial scan: $count / $note"
     }
     if (([E1682Smoke]::GetWindowLong([E1682Smoke]::GetDlgItem($window,130),-16) -band 0x10000000) -ne 0 -or
