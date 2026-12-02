@@ -397,15 +397,13 @@ private:
     }
     void fontAndLayout(UINT dpi) {
         dpi_ = dpi ? dpi : 96;
-        NONCLIENTMETRICSW metrics{};
-        metrics.cbSize = sizeof(metrics);
-        SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi_);
+        auto style = messageFont(dpi_);
         auto oldFont = font_, oldHeading = headingFont_, oldSection = sectionFont_;
-        font_ = CreateFontIndirectW(&metrics.lfMessageFont);
-        metrics.lfMessageFont.lfWeight = FW_SEMIBOLD;
-        headingFont_ = CreateFontIndirectW(&metrics.lfMessageFont);
-        metrics.lfMessageFont.lfHeight = MulDiv(metrics.lfMessageFont.lfHeight, 110, 100);
-        sectionFont_ = CreateFontIndirectW(&metrics.lfMessageFont);
+        font_ = CreateFontIndirectW(&style);
+        style.lfWeight = FW_SEMIBOLD;
+        headingFont_ = CreateFontIndirectW(&style);
+        style.lfHeight = MulDiv(style.lfHeight, 110, 100);
+        sectionFont_ = CreateFontIndirectW(&style);
         for (auto& item : items_) {
             const auto id = GetDlgCtrlID(item.handle);
             auto font = id == status ? headingFont_ : font_;

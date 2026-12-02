@@ -338,6 +338,7 @@ void viewportTests(HWND w) {
     SendMessageW(w,WM_HSCROLL,SB_LEFT,0);
     SetDlgItemTextW(w,107,L"192.168.1.250");
 }
+void checkDialogButtons(HWND dialog, int dpi, std::initializer_list<int> ids);
 void exercise(HWND w) {
     check(text(w,109)==L"连接" && GetMenuItemCount(GetMenu(w))==3, "Chinese startup and native menu");
     check(GetMenuItemCount(GetSubMenu(GetMenu(w), 0)) == 2, "settings menu items");
@@ -363,10 +364,10 @@ void exercise(HWND w) {
         for (int language : {500,501}) {
             SendMessageW(w,WM_COMMAND,language,0);
             checkLayout(w,list,dpi);
-            if (screenshots) {
+            {
                 const auto suffix = std::to_wstring(dpi) + (language==500 ? L"-zh" : L"-en");
                 RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE);
-                checkUncovered(w,suffix);
+                if (screenshots) checkUncovered(w,suffix);
                 command(w,503);
                 HWND about{};
                 wait([&]{return (about=find(L"#32770",IDC_ABOUT_LINKS)) && !text(about,IDC_VERSION).empty();},"About DPI");
@@ -375,6 +376,7 @@ void exercise(HWND w) {
                 GetClientRect(about,&client);
                 MapWindowPoints(about,nullptr,reinterpret_cast<POINT*>(&client),2);
                 check(std::abs(links.left+links.right-client.left-client.right)<=2,"About links off center");
+                checkDialogButtons(about,dpi,{IDOK});
                 saveWindow(about,L"about-"+suffix);
                 command(about,IDOK);
                 wait([&]{return !IsWindow(about);},"close scaled About");
@@ -428,7 +430,37 @@ void exercise(HWND w) {
     check(text(w, 112).find(L"IPv4") != std::wstring::npos, "invalid host error status");
     SetWindowTextW(GetDlgItem(w, 107), L"192.168.1.250");
 }
-void exerciseScan(HWND owner) {
+void checkDialogButtons(HWND dialog, int dpi, std::initializer_list<int> ids) {
+    HDC dc = GetDC(dialog);
+    const auto font = reinterpret_cast<HFONT>(SendDlgItemMessageW(dialog, IDOK, WM_GETFONT, 0, 0));
+    const auto previous = SelectObject(dc, font);
+    LOGFONTW actual{};
+    GetObjectW(font, sizeof(actual), &actual);
+    const auto expected = messageFont(dpi);
+    check(actual.lfHeight == expected.lfHeight && std::wstring_view(actual.lfFaceName) == expected.lfFaceName,
+          "dialog button must use main window font");
+    TEXTMETRICW tm{};
+    GetTextMetricsW(dc, &tm);
+    const int expectedHeight = MulDiv(controlHeight((tm.tmHeight * 96 + dpi - 1) / dpi), dpi, 96);
+    RECT client{};
+    GetClientRect(dialog, &client);
+    MapWindowPoints(dialog, nullptr, reinterpret_cast<POINT*>(&client), 2);
+    LONG right = client.left;
+    for (int id : ids) {
+        const auto label = text(dialog, id);
+        SIZE extent{};
+        GetTextExtentPoint32W(dc, label.data(), static_cast<int>(label.size()), &extent);
+        const auto button = bounds(GetDlgItem(dialog,id));
+        check(button.bottom-button.top == expectedHeight && button.right-button.left >= extent.cx+MulDiv(23,dpi,96),
+              "dialog button height or label padding");
+        check(button.left >= right && button.right <= client.right && button.bottom <= client.bottom, "dialog button overlap or clipping");
+        right = button.right;
+    }
+    SelectObject(dc, previous);
+    ReleaseDC(dialog, dc);
+}
+
+void exerciseScan(HWND owner, bool english = false, int dpi = 0) {
     ScanSettings settings{48, 14};
     std::atomic<bool> passed{};
     std::jthread tester([&] {
@@ -437,7 +469,9 @@ void exerciseScan(HWND owner) {
             wait([&]{ return (dlg = find(L"#32770", IDC_WORKERS)) && !text(dlg, IDC_RECOMMENDED).empty(); }, "scan startup");
             checkIcons(dlg);
             checkCentered(owner, dlg);
-            if (screenshots) saveWindow(dlg, L"scan-zh");
+            if (dpi) scaleDialog(dlg,dpi);
+            checkDialogButtons(dlg,dpi ? dpi : GetDpiForWindow(dlg),{IDC_RECOMMENDED,IDOK,IDCANCEL});
+            if (screenshots) saveWindow(dlg, L"scan-"+std::to_wstring(dpi)+(english?L"-en":L"-zh"));
             SetDlgItemTextW(dlg, IDC_WORKERS, L"0");
             SendDlgItemMessageW(dlg, IDOK, BM_CLICK, 0, 0);
             wait([&]{ return !text(dlg, IDC_DIALOG_STATUS).empty(); }, "scan validation error");
@@ -451,7 +485,7 @@ void exerciseScan(HWND owner) {
         } catch (const std::exception& e) { std::cerr << e.what() << '\n'; }
         if (dlg) command(dlg, passed ? IDOK : IDCANCEL);
     });
-    const bool ok = scanDialog(owner, false, settings);
+    const bool ok = scanDialog(owner, english, settings);
     tester.join();
     check(passed && ok && settings.concurrency == 24 && settings.intervalMs == 30, "scan dialog save");
 }
@@ -493,6 +527,7 @@ void exerciseRestore(HWND owner, bool english, bool apply, int dpi = 0) {
             check(selected()==16 && IsWindowEnabled(GetDlgItem(dlg,IDOK)) &&
                   text(dlg,IDOK)==(english?L"Restore selected (1)":L"恢复所选 (1)"),"single restore");
             click(IDC_SELECT_ALL);
+            checkDialogButtons(dlg,dpi ? dpi : GetDpiForWindow(dlg),{IDC_SELECT_ALL,IDOK,IDCANCEL});
             check(selected()==127 && text(dlg,IDC_SELECT_ALL)==(english?L"Clear all":L"取消全选") &&
                   text(dlg,IDOK)==(english?L"Restore selected (7)":L"恢复所选 (7)"),"partial to all");
             click(IDC_SELECT_ALL);
@@ -560,8 +595,12 @@ int main() {
                 exerciseRestore(owner,false,false);
             }
             SetWindowPos(owner,nullptr,info.rcWork.left+100,info.rcWork.top+90,800,550,SWP_NOZORDER|SWP_NOACTIVATE);
-            for (auto dpi : {96,120,144})
-                for (auto en : {false,true}) exerciseRestore(owner,en,false,dpi);
+            for (auto dpi : {96,120,144}) {
+                for (auto en : {false,true}) {
+                    exerciseRestore(owner,en,false,dpi);
+                    exerciseScan(owner,en,dpi);
+                }
+            }
         }
         DestroyWindow(owner);
         std::cout<<"Six localized layouts, nine icon images, centered dialogs, seven-field selection and manual update transitions passed\n";
