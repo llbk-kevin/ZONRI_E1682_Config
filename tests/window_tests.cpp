@@ -1,6 +1,7 @@
 #include "window.hpp"
 #include "appearance.hpp"
 #include <commctrl.h>
+#include <ole2.h>
 #include <algorithm>
 #include <atomic>
 #include <iostream>
@@ -181,6 +182,13 @@ void checkLayout(HWND w, HWND list, int dpi) {
           "connection actions must share the endpoint row");
     for (int id : {133,134}) check(std::abs((r(id).right-r(id).left)-(r(109).right-r(109).left))<=1 &&
           std::abs((r(id).bottom-r(id).top)-(r(109).bottom-r(109).top))<=1,"equal maintenance buttons");
+    check(r(133).left>=r(112).right && r(134).left>=r(114).right &&
+          r(133).left==r(134).left && r(134).top>r(133).bottom, "maintenance actions beside status");
+    for (int id=140;id<145;++id) {
+        check(r(id).left==r(140).left && r(id).right==r(140).right &&
+              r(id).left>r(230+id-140).right, "hardware information columns");
+        if(id>140) check(r(id).top>r(id-1).bottom, "hardware rows overlap");
+    }
     auto first = r(116);
     for (int field=117;field<=120;++field) {
         auto row = r(field);
@@ -208,6 +216,42 @@ void checkLayout(HWND w, HWND list, int dpi) {
     std::cout << "DPI " << dpi << " filter gaps " << r(100).top-r(202).bottom << "/"
               << r(101).top-r(203).bottom << " px, column widths " << r(109).right-r(107).left
               << "/" << first.right-r(208).left << " px\n";
+}
+void copyDetails(HWND w) {
+    check(SUCCEEDED(OleInitialize(nullptr)), "clipboard test COM initialization");
+    struct ClipboardRestore {
+        IDataObject* saved{};
+        ~ClipboardRestore() {
+            if (saved) { OleSetClipboard(saved); OleFlushClipboard(); saved->Release(); }
+            OleUninitialize();
+        }
+    } clipboard;
+    check(SUCCEEDED(OleGetClipboard(&clipboard.saved)), "preserve clipboard contents");
+    const DWORD ui = GetWindowThreadProcessId(w,nullptr);
+    check(AttachThreadInput(GetCurrentThreadId(),ui,TRUE), "attach copy test thread");
+    BYTE original[256]{}, pressed[256]{};
+    GetKeyboardState(original);
+    std::copy(std::begin(original),std::end(original),std::begin(pressed));
+    pressed[VK_CONTROL] |= 0x80;
+    for(int id=140;id<145;++id) {
+        const auto field=GetDlgItem(w,id);
+        SetFocus(field);
+        SetKeyboardState(pressed);
+        SendMessageW(field,WM_KEYDOWN,'A',1);
+        SetKeyboardState(original);
+        DWORD start{},end{};
+        SendMessageW(field,EM_GETSEL,reinterpret_cast<WPARAM>(&start),reinterpret_cast<LPARAM>(&end));
+        check(start==0 && end==text(w,id).size(),"Ctrl+A did not select the read-only value");
+        SendMessageW(field,WM_COPY,0,0);
+        wait([&]{return OpenClipboard(w)!=FALSE;},"open copied value");
+        const auto handle=GetClipboardData(CF_UNICODETEXT);
+        const auto value=handle?static_cast<const wchar_t*>(GlobalLock(handle)):nullptr;
+        const std::wstring copied=value?value:L"";
+        if(value) GlobalUnlock(handle);
+        CloseClipboard();
+        check(copied==text(w,id),"read-only clipboard value");
+    }
+    AttachThreadInput(GetCurrentThreadId(),ui,FALSE);
 }
 void viewportTests(HWND w) {
     MONITORINFO monitor{};
@@ -246,6 +290,7 @@ void viewportTests(HWND w) {
                 SendMessageW(w, WM_MOUSEWHEEL, MAKEWPARAM(0,-WHEEL_DELTA), 0);
                 check(text(w,107)==L"192.168.0.022", "scrolling overwrote input");
                 SendMessageW(w, WM_VSCROLL, SB_TOP, 0);
+                RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE|RDW_ERASE);
                 if (screenshots) saveWindow(w,L"viewport-"+std::to_wstring(screen.cx)+L"-"+
                     std::to_wstring(dpi)+(language==500?L"-zh":L"-en"));
             }
@@ -315,11 +360,18 @@ void exercise(HWND w) {
                 wait([&]{return !IsWindow(about);},"close scaled About");
             }
             check((GetWindowLongW(list,GWL_STYLE)&WS_VSCROLL)!=0,"vertical overflow not exercised");
-            check(GetWindowLongW(GetDlgItem(w,115),GWL_STYLE)&WS_VISIBLE, "device details hidden");
-            auto details = text(w,115);
-            check(std::count(details.begin(),details.end(),L'—')==5,"offline identity placeholders");
+            for (int id = 140; id < 145; ++id) {
+                const auto field=GetDlgItem(w,id);
+                check((GetWindowLongW(field,GWL_STYLE)&(WS_VISIBLE|ES_READONLY))==(WS_VISIBLE|ES_READONLY),
+                      "device details not visible or read-only");
+                check(text(w,id)==L"—", "offline identity placeholder");
+                SendMessageW(field, WM_CHAR, 'x', 1);
+                SendMessageW(field, WM_PASTE, 0, 0);
+                check(text(w,id)==L"—", "read-only field accepted user edit");
+            }
         }
     }
+    copyDetails(w);
     viewportTests(w);
     check(!(GetWindowLongW(GetDlgItem(w,130),GWL_STYLE)&WS_VISIBLE) &&
            (GetWindowLongW(GetDlgItem(w,136),GWL_STYLE)&WS_VISIBLE), "idle progress has no active animation");

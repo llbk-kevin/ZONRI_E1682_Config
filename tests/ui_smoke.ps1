@@ -102,9 +102,17 @@ try {
     if (([E1682Smoke]::GetWindowLong([E1682Smoke]::GetDlgItem($window, 120), -16) -band 0x800) -ne 0) {
         throw 'MAC field must be editable after readback'
     }
-    if (!([E1682Smoke]::GetWindowLong([E1682Smoke]::GetDlgItem($window,115),-16) -band 0x10000000) -or (Text 115) -notmatch 'DIV  [0-9]+') {
-        throw 'Live device details are missing'
+    foreach ($id in 140..144) {
+        if (([E1682Smoke]::GetWindowLong([E1682Smoke]::GetDlgItem($window,$id),-16) -band 0x800) -eq 0 -or (Text $id) -eq '') {
+            throw 'Live read-only device details are missing'
+        }
     }
+    if ((Text 144) -notmatch '^[0-9]+$') { throw 'DIV readback missing' }
+    [void][E1682Smoke]::Send($window,140,0x00b1,0,5)
+    $selected = [E1682Smoke]::Send($window,140,0x00b0,0,0)
+    $reading = Text 114
+    Wait-Until { (Text 114) -ne $reading } 'Poll during information selection'
+    if ([E1682Smoke]::Send($window,140,0x00b0,0,0) -ne $selected) { throw 'Polling changed selection' }
     Click 104
     Wait-Until { (Text 131) -match 'Stopped' } 'Scan cancellation did not preserve progress'
     if ((Text 109) -ne 'Disconnect') { throw 'Scan cancellation disconnected the board' }

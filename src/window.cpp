@@ -14,11 +14,13 @@ constexpr UINT changed = WM_APP + 1;
 constexpr wchar_t windowClass[] = L"E1682ConfigWindow";
 enum Control {
     adapter = 100, scope, subnet, searchPort, search, results = 106,
-    host, port, connect, status = 112, lastRead = 114, identity,
-    newIp, newPort, gateway, mask, mac, networkApply = 122, range = 125, rangeApply, rate, rateApply,
+    host, port, connect, status = 112, lastRead = 114,
+    newIp = 116, newPort, gateway, mask, mac, networkApply = 122, range = 125, rangeApply, rate, rateApply,
     progressBar = 130, progressText, scanNote, restart, restore, progressStill = 136,
+    firstDetail = 140,
     searchTitle = 200, configTitle, adapterLabel, scopeLabel, cidrLabel, searchPortLabel,
     hostLabel, portLabel, firstNetworkLabel, rangeLabel = firstNetworkLabel + 5, rateLabel,
+    firstDetailLabel = 230,
     chinese = 500, english, searchSettings, about, refreshAdapters
 };
 constexpr UINT_PTR restartCueTimer = 1;
@@ -112,6 +114,12 @@ private:
         auto self = reinterpret_cast<Window*>(data);
         if (message == WM_SETFOCUS)
             PostMessageW(self->hwnd_, revealFocus, reinterpret_cast<WPARAM>(child), 0);
+        const int id = GetDlgCtrlID(child);
+        if (id >= firstDetail && id < firstDetail + 5 && message == WM_KEYDOWN &&
+            w == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            SendMessageW(child, EM_SETSEL, 0, -1);
+            return 0;
+        }
         if (message == WM_NCDESTROY) RemoveWindowSubclass(child, childProcedure, 1);
         return DefSubclassProc(child, message, w, l);
     }
@@ -359,7 +367,12 @@ private:
         label(lastRead);
         button(restart, L"软重启 / Soft restart");
         button(restore, L"恢复默认设置… / Restore defaults…");
-        label(identity);
+        const wchar_t* details[]{L"设备 ID / Device ID", L"硬件版本 / Hardware", L"固件版本 / Firmware",
+                                 L"启动次数 / Boot count", L"DIV"};
+        for (int i = 0; i < 5; ++i) {
+            label(firstDetailLabel + i, details[i]);
+            add(firstDetail + i, L"EDIT", L"—", WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE);
+        }
         const wchar_t* names[]{L"IP 地址 / IP address", L"端口 / Port", L"网关 / Gateway",
                               L"子网掩码 / Subnet mask", L"MAC 地址 / MAC address"};
         for (int i = 0; i < 5; ++i) {
@@ -431,7 +444,7 @@ private:
             DrawTextW(dc, value.c_str(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
             return std::max<int>(line, (r.bottom * 96 + static_cast<int>(dpi_) - 1) / static_cast<int>(dpi_));
         };
-        const int statusHeight = wrappedHeight(status, col, headingFont_);
+
         const int noteHeight = read(control(scanNote)).empty() ? 0 : wrappedHeight(scanNote, right - x, font_) + 4;
         SelectObject(dc, font_);
         int actionWidth = 0;
@@ -441,11 +454,14 @@ private:
             GetTextExtentPoint32W(dc, name, lstrlenW(name), &extent);
             actionWidth = std::max(actionWidth, logical(extent.cx) + 28);
         }
+        const int statusWidth = col - actionWidth - gap;
+        const int statusHeight = wrappedHeight(status, statusWidth, headingFont_);
         const int rowPitch = field + 7;
         const int stateOffset = line + 5 + btn + 7;
         const int lastReadOffset = stateOffset + statusHeight + 2;
-        const int maintenanceOffset = lastReadOffset + line + 8, infoOffset = maintenanceOffset + btn + 8;
-        const int cardHeight = 3 * line + 15;
+        const int infoOffset = std::max(lastReadOffset + line, stateOffset + 2 * btn + gap) + 8;
+        const int detailHeight = line + 6, detailPitch = detailHeight + 4;
+        const int cardHeight = 5 * detailPitch + 8;
         const int bodyHeight = std::max(infoOffset + cardHeight, 5 * rowPitch + btn);
         const int listMinimum = 4 * (line + 6);
         minimum_ = {baseWidth, std::max(baseHeight,
@@ -531,12 +547,16 @@ private:
         place(host, x, bodyY + line + 5, hostWidth, field);
         place(port, leftPort, bodyY + line + 5, devicePortWidth, field);
         place(connect, leftPort + devicePortWidth + gap, bodyY + line + 5, actionWidth, btn);
-        place(status, x, bodyY + stateOffset, col, statusHeight);
-        place(lastRead, x, bodyY + lastReadOffset, col, line);
-        place(restart, x, bodyY + maintenanceOffset, actionWidth, btn);
-        place(restore, x + actionWidth + gap, bodyY + maintenanceOffset, actionWidth, btn);
+        place(status, x, bodyY + stateOffset, col - actionWidth - gap, statusHeight);
+        place(lastRead, x, bodyY + lastReadOffset, col - actionWidth - gap, line);
+        place(restart, x + col - actionWidth, bodyY + stateOffset, actionWidth, btn);
+        place(restore, x + col - actionWidth, bodyY + stateOffset + btn + gap, actionWidth, btn);
         infoCard_ = {scale(x), scale(bodyY + infoOffset), scale(x + col), scale(bodyY + infoOffset + cardHeight)};
-        place(identity, x + 8, bodyY + infoOffset + 6, col - 16, 3 * line + 3);
+        for (int i = 0; i < 5; ++i) {
+            const int y = bodyY + infoOffset + 6 + i * detailPitch;
+            place(firstDetailLabel + i, x + 8, y + (detailHeight - line) / 2, 98, line);
+            place(firstDetail + i, x + 110, y, col - 118, detailHeight);
+        }
 
         constexpr int labelWidth = 110;
         for (int i = 0; i < 5; ++i) {
@@ -703,11 +723,17 @@ private:
         const Info empty{};
         const auto& info = current_ ? *current_ : empty;
         set(lastRead, tr(L"最后回读 / Last read") + L"  " + (current_ ? readTime_ : L"—"));
-        set(identity, tr(L"设备 ID / Device ID") + L"  " + value(info.id) + L"\r\n" +
-            tr(L"硬件 / Hardware") + L"  " + value(info.hardware) + L"     " + tr(L"固件 / Firmware") +
-            L"  " + value(info.firmware) + L"\r\n" + tr(L"启动次数 / Boot count") + L"  " +
-            (current_ ? std::to_wstring(info.boot) : L"—") + L"     DIV  " +
-            (current_ ? std::to_wstring(info.divider) : L"—"));
+        const std::wstring values[]{value(info.id), value(info.hardware), value(info.firmware),
+            current_ ? std::to_wstring(info.boot) : L"—", current_ ? std::to_wstring(info.divider) : L"—"};
+        for (int i = 0; i < 5; ++i) {
+            const auto field = control(firstDetail + i);
+            if (read(field) == values[i]) continue;
+            DWORD start{}, end{};
+            SendMessageW(field, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+            SetWindowTextW(field, values[i].c_str());
+            const auto length = static_cast<DWORD>(values[i].size());
+            SendMessageW(field, EM_SETSEL, std::min(start, length), std::min(end, length));
+        }
     }
     void renderInfo(const Info& info) {
         const auto& net = pending_ ? *pending_ : info.network;
@@ -1160,7 +1186,8 @@ private:
             if (highContrast()) return DefWindowProcW(hwnd_, message, wparam, lparam);
             auto dc = reinterpret_cast<HDC>(wparam);
             const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lparam));
-            if (id == identity) {
+            if ((id >= firstDetail && id < firstDetail + 5) ||
+                (id >= firstDetailLabel && id < firstDetailLabel + 5)) {
                 SetBkColor(dc, RGB(246, 248, 250));
                 SetTextColor(dc, RGB(52, 62, 74));
                 return reinterpret_cast<LRESULT>(infoBrush_);
