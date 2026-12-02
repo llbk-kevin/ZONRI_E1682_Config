@@ -134,7 +134,19 @@ void Session::renewPin(bool force) {
 }
 Info Session::readTarget(const Target& target, std::stop_token stop) {
     renewPin();
-    const auto info = connection_.info(stop);
+    auto info = connection_.info(stop);
+    if (previous_ && pending_ && pendingBoard_ && target.endpoint == previous_->endpoint &&
+        info.network == *pending_ && info.boot == pendingBoard_->boot &&
+        matchesBoard(*pendingBoard_, info, pending_->mac)) {
+        const bool expectedOriginal = target.expectedMac && *target.expectedMac == previous_->mac;
+        const bool sameSocket = online_ && active_.endpoint == target.endpoint &&
+                                active_.expectedMac == target.expectedMac;
+        // Firmware can report the staged values while its TCP endpoint is still the old one.
+        // For a staged MAC change, also require a previously verified or pinned connection.
+        if ((!target.expectedMac || expectedOriginal) &&
+            (info.network.mac == previous_->mac || (expectedOriginal && ((target.directed && pin_) || sameSocket))))
+            info.network = *previous_;
+    }
     if (target.expectedMac && (info.network.mac != *target.expectedMac || info.network.endpoint != target.endpoint))
         throw Failure{L"连接读回的 MAC 或地址与所选设备不符 / Readback MAC or endpoint does not match the selected device"};
     return info;

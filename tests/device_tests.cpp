@@ -57,7 +57,7 @@ void codec() {
     expectFailure([&] { decodeInfo(std::span{frame}.first(11)); });
 }
 
-enum class MockMode { normal, badHeader, timeout, drops, configuration, failRate, networkRefresh };
+enum class MockMode { normal, badHeader, timeout, drops, configuration, failRate, networkRefresh, stagedReadback };
 class Mock {
 public:
     explicit Mock(MockMode mode = MockMode::normal) : mode_(mode) {
@@ -99,7 +99,7 @@ public:
     }
     static constexpr Mac storedMac{0x02,0x10,0x20,0x30,0x40,0x52};
 private:
-    bool configured() const { return mode_ == MockMode::configuration || mode_ == MockMode::failRate || mode_ == MockMode::networkRefresh; }
+    bool configured() const { return mode_ == MockMode::configuration || mode_ == MockMode::failRate || mode_ == MockMode::networkRefresh || mode_ == MockMode::stagedReadback; }
     void reply(SOCKET socket, const Bytes& frame, bool split = false) {
         const auto head = split ? 9u : static_cast<unsigned>(frame.size());
         send(socket, reinterpret_cast<const char*>(frame.data()), head, 0);
@@ -146,7 +146,7 @@ private:
                         response[21] = static_cast<std::uint8_t>(endpoint_.port);
                         response[22] = static_cast<std::uint8_t>(endpoint_.port >> 8);
                         if (configured() || reportNetwork_) {
-                            const auto wire = networkCommand(network());
+                            const auto wire = networkCommand(mode_ == MockMode::stagedReadback ? staged() : network());
                             std::copy_n(wire.begin()+5, 20, response.begin()+17);
                         }
                         response[37] = range_;
@@ -439,6 +439,38 @@ void nativeSessionTests() {
     check(done.progress.stopped && done.progress.checked == 1 && !slow.pins, "cancel native phase without losing count");
 }
 
+
+void stagedNetworkReadback() {
+    Mock mock(MockMode::stagedReadback);
+    const auto original = mock.network();
+    auto changed = original;
+    changed.endpoint.ip = 0xc0a800f8;
+    Session session(false, [] {}, nullptr, [&](Connection& connection, Endpoint endpoint, Binding, std::stop_token stop) {
+        if (endpoint != mock.network().endpoint) throw Failure{L"Connecting to inactive simulated address"};
+        connection.open(mock.endpoint(), {}, stop);
+    });
+    const Target selected{original.endpoint, {}, {}, original.mac};
+    const auto ready = [](const Event& event) {
+        return event.kind == EventKind::state && event.phase == Phase::ready;
+    };
+    const auto pending = [](const Event& event) {
+        return event.kind == EventKind::state && event.phase == Phase::restartPending;
+    };
+    session.submit(Job{Action::connect, selected});
+    waitEvent(session, ready, 3s);
+    session.submit(Job{Action::network, {}, 0, changed, flag(Field::ip)});
+    waitEvent(session, pending, 4s);
+    check(mock.staged() == changed && mock.network() == original, "stage without activating the network");
+    const auto polled = waitEvent(session, [](const Event& event) { return event.info.has_value(); }, 3s);
+    check(polled.info->network == original, "staged readback retains the active endpoint while polling");
+    session.cancel();
+    waitEvent(session, [](const Event& event) { return event.kind == EventKind::state && event.phase == Phase::offline; }, 3s);
+    session.submit(Job{Action::connect, selected});
+    waitEvent(session, pending, 4s);
+    session.submit(Job{Action::restart});
+    const auto verified = waitEvent(session, [](const Event& event) { return event.info && event.info->boot == 14; }, 8s);
+    check(verified.info->network == changed, "restart verifies the requested address and original MAC");
+}
 void restoreTests() {
     auto attach = [](Mock& mock) {
         return std::make_unique<Session>(false, [] {}, nullptr,
@@ -765,6 +797,7 @@ int main(int argc, char** argv) {
             codec();
             updateTests();
             restoreTests();
+            stagedNetworkReadback();
             transport();
             worker();
             discoveryProgress();
