@@ -14,9 +14,9 @@ constexpr UINT changed = WM_APP + 1;
 constexpr wchar_t windowClass[] = L"E1682ConfigWindow";
 enum Control {
     adapter = 100, scope, subnet, searchPort, search, results = 106,
-    host, port, connect, status = 112, lastRead = 114,
+    host, port, connect, statusBar = 112,
     newIp = 116, newPort, gateway, mask, mac, networkApply = 122, range = 125, rangeApply, rate, rateApply,
-    progressBar = 130, progressText, scanNote, restart, restore, progressStill = 136,
+    progressBar = 130, progressText, restart = 133, restore, progressStill = 136,
     firstDetail = 140,
     searchTitle = 200, configTitle, adapterLabel, scopeLabel, cidrLabel, searchPortLabel,
     hostLabel, portLabel, firstNetworkLabel, rangeLabel = firstNetworkLabel + 5, rateLabel,
@@ -52,7 +52,6 @@ public:
     }
     ~Window() {
         DeleteObject(font_);
-        DeleteObject(headingFont_);
         DeleteObject(sectionFont_);
         DeleteObject(dirtyBrush_);
         DeleteObject(infoBrush_);
@@ -64,7 +63,7 @@ public:
         RECT bounds{};
         GetWindowRect(hwnd_, &bounds);
         if (initial) {
-            bounds = {0, 0, scale(minimum_.cx), scale(minimum_.cy)};
+            bounds = {0, 0, scale(minimum_.cx), scale(minimum_.cy) + statusBarHeight()};
             AdjustWindowRectExForDpi(&bounds, WS_OVERLAPPEDWINDOW, TRUE, 0, dpi_);
         }
         bounds = fitWindowToWorkArea(bounds, monitor.rcWork, center);
@@ -97,17 +96,6 @@ private:
         hc.cbSize = sizeof(hc);
         return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
     }
-    COLORREF statusColor() const {
-        if (statusError_) return RGB(185, 28, 28);
-        switch (phase_) {
-        case Phase::ready: return RGB(16, 124, 65);
-        case Phase::restartPending: return RGB(161, 88, 0);
-        case Phase::connecting:
-        case Phase::busy:
-        case Phase::restarting: return RGB(0, 95, 184);
-        default: return RGB(95, 102, 112);
-        }
-    }
 
     void add(int id, const wchar_t* kind, const wchar_t* text, DWORD styles, DWORD extended = 0) {
         HWND item = CreateWindowExW(extended, kind, text, WS_CHILD | WS_VISIBLE | styles,
@@ -131,10 +119,10 @@ private:
     }
     void reveal(HWND child) {
         if (!IsChild(hwnd_, child) || !IsWindowVisible(child)) return;
-        RECT item{}, client{};
+        RECT item{};
         GetWindowRect(child, &item);
         MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&item), 2);
-        GetClientRect(hwnd_, &client);
+        const auto client = contentViewport();
         auto offset = [](int start, int end, int extent) {
             if (start < 0) return start;
             return end > extent ? end - extent : 0;
@@ -214,20 +202,32 @@ private:
             if (!notes.empty()) notes += L" · ";
             notes += tr(p.nativeNote);
         }
-        const bool wasEmpty = read(control(scanNote)).empty();
-        set(scanNote, notes);
-        if (wasEmpty != notes.empty()) arrange();
+        setStatusPart(2, notes);
         if (hits_.empty()) InvalidateRect(control(results), nullptr, TRUE);
+    }
+    int statusBarHeight() const {
+        RECT rect{};
+        return GetWindowRect(control(statusBar), &rect) ? rect.bottom - rect.top : 0;
+    }
+    RECT contentViewport() const {
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        client.bottom = std::max<LONG>(0, client.bottom - statusBarHeight());
+        return client;
+    }
+    void setStatusPart(unsigned part, const std::wstring& text) {
+        if (statusParts_[part] == text) return;
+        statusParts_[part] = text;
+        const auto value = reinterpret_cast<LPARAM>(statusParts_[part].c_str());
+        SendDlgItemMessageW(hwnd_, statusBar, SB_SETTEXTW, part, value);
+        SendDlgItemMessageW(hwnd_, statusBar, SB_SETTIPTEXTW, part, value);
     }
     void renderStatus() {
         auto text = tr(statusText_);
         if (phase_ == Phase::offline && pending_ && previous_)
             text += L"   " + tr(L"旧地址 / Previous") + L" " + formatEndpoint(previous_->endpoint) +
                     L" → " + formatEndpoint(pending_->endpoint);
-        if (read(control(status)) != text) {
-            set(status, text);
-            arrange();
-        }
+        setStatusPart(0, text);
     }
     void setTooltip(int id, const std::wstring& text) {
         if (!tooltip_) return;
@@ -366,15 +366,12 @@ private:
             c.pszText = const_cast<wchar_t*>(L"");
             ListView_InsertColumn(control(results), i, &c);
         }
-        label(scanNote);
         label(configTitle, L"设备连接与配置 / Connection and settings");
         label(hostLabel, L"设备 IP / Device IP");
         edit(host, L"192.168.1.250");
         label(portLabel, L"端口 / Port");
         edit(port, L"6000", true);
         button(connect, L"连接 / Connect");
-        label(status);
-        label(lastRead);
         button(restart, L"软重启 / Soft restart");
         button(restore, L"恢复默认设置… / Restore defaults…");
         const wchar_t* details[]{L"设备 ID / Device ID", L"硬件版本 / Hardware", L"固件版本 / Firmware",
@@ -398,6 +395,9 @@ private:
         label(rateLabel, L"采样率（kS/s） / Sample rate (kS/s)");
         edit(rate);
         button(rateApply, L"应用 / Apply");
+        CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | SBT_TOOLTIPS,
+            0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(statusBar)),
+            GetModuleHandleW(nullptr), nullptr);
         populateAdapters(preference(L"Adapter"), parseIp(preference(L"AdapterSource")).value_or(0), true);
         fontAndLayout(GetDpiForWindow(hwnd_));
         language();
@@ -407,20 +407,19 @@ private:
     void fontAndLayout(UINT dpi) {
         dpi_ = dpi ? dpi : 96;
         auto style = messageFont(dpi_);
-        auto oldFont = font_, oldHeading = headingFont_, oldSection = sectionFont_;
+        auto oldFont = font_, oldSection = sectionFont_;
         font_ = CreateFontIndirectW(&style);
         style.lfWeight = FW_SEMIBOLD;
-        headingFont_ = CreateFontIndirectW(&style);
         style.lfHeight = MulDiv(style.lfHeight, 110, 100);
         sectionFont_ = CreateFontIndirectW(&style);
         for (auto& item : items_) {
             const auto id = GetDlgCtrlID(item.handle);
-            auto font = id == status ? headingFont_ : font_;
+            auto font = font_;
             if (id == searchTitle || id == configTitle) font = sectionFont_;
             SendMessageW(item.handle, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         }
         DeleteObject(oldFont);
-        DeleteObject(oldHeading);
+        SendDlgItemMessageW(hwnd_, statusBar, WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE);
         DeleteObject(oldSection);
         if (tooltip_) {
             SendMessageW(tooltip_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE);
@@ -437,11 +436,8 @@ private:
         GetClientRect(hwnd_, &client);
         if (!client.right || !client.bottom) return;
         arranging_ = true;
-        int width = std::max(baseWidth, logical(client.right)), height = logical(client.bottom);
         constexpr int edge = 12, inset = 15, gap = 12, sectionGap = 18, titleTop = 6;
         const int x = edge + inset;
-        int right = width - x, mid = width / 2;
-        int col = mid - inset - x, rx = right - col;
 
         HDC dc = GetDC(hwnd_);
         auto old = SelectObject(dc, font_);
@@ -456,32 +452,25 @@ private:
         GetTextMetricsW(dc, &tm);
         const int titleHeight = logicalCeiling(tm.tmHeight) + 3;
         const int field = controlHeight(line);
-        auto wrappedHeight = [&](int id, int available, HFONT measureFont) {
-            SelectObject(dc, measureFont);
-            const auto value = read(control(id));
-            RECT r{0, 0, scale(available), 0};
-            DrawTextW(dc, value.c_str(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-            return std::max<int>(line, (r.bottom * 96 + static_cast<int>(dpi_) - 1) / static_cast<int>(dpi_));
-        };
-
-        const int noteHeight = read(control(scanNote)).empty() ? 0 : wrappedHeight(scanNote, right - x, font_) + 4;
         SelectObject(dc, font_);
         int actionWidth = 0;
         for (const auto* name : {L"连接", L"断开", L"正在连接…", L"软重启", L"恢复默认设置…",
                                  L"Connect", L"Disconnect", L"Connecting…", L"Soft restart", L"Restore defaults…"}) {
             SIZE extent{};
             GetTextExtentPoint32W(dc, name, lstrlenW(name), &extent);
-            actionWidth = std::max(actionWidth, logical(extent.cx) + 28);
+            actionWidth = std::max(actionWidth, logicalCeiling(extent.cx) + 20);
         }
-        const int statusWidth = col - actionWidth - gap;
-        const int statusHeight = wrappedHeight(status, statusWidth, headingFont_);
+        int readWidth = 0;
+        for (const auto* caption : {L"最后回读  00:00:00", L"Last read  00:00:00"}) {
+            SIZE extent{};
+            GetTextExtentPoint32W(dc, caption, lstrlenW(caption), &extent);
+            readWidth = std::max(readWidth, static_cast<int>(extent.cx) + scale(18));
+        }
         const int rowPitch = field + 7;
         const int connectionY = line + 5;
-        const int stateOffset = connectionY + field + gap;
-        const int lastReadOffset = stateOffset + statusHeight + 2;
+        const int buttonsY = connectionY + field + gap;
         const int networkApplyY = 5 * rowPitch;
-        const int detailsY = std::max({lastReadOffset + line + gap, stateOffset + 2 * field + 2 * gap,
-                                      networkApplyY + field + gap - 3 * rowPitch});
+        const int detailsY = std::max(buttonsY + field + gap, networkApplyY + field + gap - 3 * rowPitch);
         const int bodyHeight = detailsY + 4 * rowPitch + field;
         HWND list = control(results);
         RECT header{};
@@ -493,11 +482,14 @@ private:
         const int filtersY = titleTop + titleHeight + 7;
         const int controlsY = filtersY + line + 5;
         const int searchY = controlsY + field + 8, listY = searchY + field + 8;
-        minimum_ = {baseWidth, std::max(baseHeight, listY + listMinimum + noteHeight + 10 +
+        minimum_ = {std::max(baseWidth, 2 * (x + inset + 3 * actionWidth + 2 * gap)),
+            std::max(baseHeight, listY + listMinimum + 10 +
             sectionGap + titleHeight + 8 + bodyHeight + edge + inset)};
+        SendDlgItemMessageW(hwnd_, statusBar, WM_SIZE, 0, 0);
         const DWORD oldStyle = GetWindowLongW(hwnd_, GWL_STYLE);
         int availableWidth = client.right + ((oldStyle & WS_VSCROLL) ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_) : 0);
-        int availableHeight = client.bottom + ((oldStyle & WS_HSCROLL) ? GetSystemMetricsForDpi(SM_CYHSCROLL, dpi_) : 0);
+        int availableHeight = client.bottom - statusBarHeight() +
+            ((oldStyle & WS_HSCROLL) ? GetSystemMetricsForDpi(SM_CYHSCROLL, dpi_) : 0);
         bool horizontal = false, vertical = false;
         for (int pass = 0; pass < 3; ++pass) {
             horizontal = availableWidth - (vertical ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_) : 0) < scale(minimum_.cx);
@@ -505,11 +497,17 @@ private:
         }
         ShowScrollBar(hwnd_, SB_HORZ, horizontal);
         ShowScrollBar(hwnd_, SB_VERT, vertical);
-        GetClientRect(hwnd_, &client);
-        width = std::max<int>(minimum_.cx, logical(client.right));
-        height = std::max<int>(minimum_.cy, logical(client.bottom));
-        right = width - x; mid = width / 2;
-        col = mid - inset - x; rx = right - col;
+        SendDlgItemMessageW(hwnd_, statusBar, WM_SIZE, 0, 0);
+        client = contentViewport();
+        const int statusWidth = client.right;
+        const int readPart = std::min(readWidth, statusWidth / 3);
+        const int connectionPart = (statusWidth - readPart) * 2 / 5;
+        const int parts[]{connectionPart, connectionPart + readPart, -1};
+        SendDlgItemMessageW(hwnd_, statusBar, SB_SETPARTS, std::size(parts), reinterpret_cast<LPARAM>(parts));
+        const int width = std::max<int>(minimum_.cx, client.right * 96 / static_cast<int>(dpi_));
+        const int height = std::max<int>(minimum_.cy, client.bottom * 96 / static_cast<int>(dpi_));
+        const int right = width - x, mid = width / 2;
+        const int col = mid - inset - x, rx = right - col;
         auto updateScroll = [&](int bar, int content, int page, LONG& position) {
             position = std::clamp<LONG>(position, 0, std::max(0, content - page));
             SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS, 0, content - 1,
@@ -520,12 +518,14 @@ private:
         updateScroll(SB_VERT, scale(height), client.bottom, scroll_.y);
         SelectObject(dc, sectionFont_);
         HDWP batch = BeginDeferWindowPos(static_cast<int>(items_.size()));
-        auto place = [&](int id, int left, int top, int w, int h) {
+        auto placePixels = [&](int id, int x, int y, int cw, int ch) {
             const auto flags = SWP_NOZORDER | SWP_NOACTIVATE;
-            const int px = scale(left) - scroll_.x, py = scale(top) - scroll_.y;
-            const int cw = scale(left + w) - scale(left), ch = scale(top + h) - scale(top);
+            const int px = x - scroll_.x, py = y - scroll_.y;
             if (batch) batch = DeferWindowPos(batch, control(id), nullptr, px, py, cw, ch, flags);
             else SetWindowPos(control(id), nullptr, px, py, cw, ch, flags);
+        };
+        auto place = [&](int id, int left, int top, int w, int h) {
+            placePixels(id, scale(left), scale(top), scale(left + w) - scale(left), scale(top + h) - scale(top));
         };
         auto heading = [&](int id, int y) {
             SIZE size{};
@@ -562,21 +562,25 @@ private:
         const int bodyY = height - edge - inset - bodyHeight;
         const int titleY = bodyY - titleHeight - 8;
         const int searchBottom = titleY - sectionGap;
-        place(results, x, listY, right - x, std::max(24, searchBottom - 10 - noteHeight - listY));
-        place(scanNote, x, searchBottom - noteHeight - 5, right - x, noteHeight);
+        place(results, x, listY, right - x, std::max(24, searchBottom - 10 - listY));
         heading(configTitle, titleY);
 
         constexpr int devicePortWidth = 68;
-        const int hostWidth = col - 2 * gap - devicePortWidth - actionWidth, leftPort = x + hostWidth + gap;
+        const int hostWidth = col - gap - devicePortWidth, leftPort = x + hostWidth + gap;
         place(hostLabel, x, bodyY, hostWidth, line);
         place(portLabel, leftPort, bodyY, devicePortWidth, line);
         place(host, x, bodyY + line + 5, hostWidth, field);
         place(port, leftPort, bodyY + line + 5, devicePortWidth, field);
-        place(connect, leftPort + devicePortWidth + gap, bodyY + line + 5, actionWidth, field);
-        place(status, x, bodyY + stateOffset, col - actionWidth - gap, statusHeight);
-        place(lastRead, x, bodyY + lastReadOffset, col - actionWidth - gap, line);
-        place(restart, x + col - actionWidth, bodyY + stateOffset, actionWidth, field);
-        place(restore, x + col - actionWidth, bodyY + stateOffset + field + gap, actionWidth, field);
+        const int buttonSpan = scale(x + col) - scale(x) - 2 * scale(gap);
+        const int buttonWidth = buttonSpan / 3, remainder = buttonSpan % 3;
+        int buttonX = scale(x);
+        const int buttonY = scale(bodyY + buttonsY);
+        const int buttonHeight = scale(bodyY + buttonsY + field) - buttonY;
+        placePixels(connect, buttonX, buttonY, buttonWidth, buttonHeight);
+        buttonX += buttonWidth + scale(gap) + (remainder + 1) / 2;
+        placePixels(restart, buttonX, buttonY, buttonWidth, buttonHeight);
+        buttonX += buttonWidth + scale(gap) + remainder / 2;
+        placePixels(restore, buttonX, buttonY, buttonWidth, buttonHeight);
         constexpr int detailLabelWidth = 110;
         for (int i = 0; i < 5; ++i) {
             const int y = bodyY + detailsY + i * rowPitch;
@@ -757,7 +761,7 @@ private:
         auto value = [&](const Id& id) { return current_ ? formatHex(id, L' ') : std::wstring(L"—"); };
         const Info empty{};
         const auto& info = current_ ? *current_ : empty;
-        set(lastRead, tr(L"最后回读 / Last read") + L"  " + (current_ ? readTime_ : L"—"));
+        setStatusPart(1, tr(L"最后回读 / Last read") + L"  " + (current_ ? readTime_ : L"—"));
         const std::wstring values[]{value(info.id), value(info.hardware), value(info.firmware),
             current_ ? std::to_wstring(info.boot) : L"—", current_ ? std::to_wstring(info.divider) : L"—"};
         for (int i = 0; i < 5; ++i) {
@@ -1245,9 +1249,7 @@ private:
             SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
             COLORREF color = GetSysColor(COLOR_WINDOWTEXT);
             if (id == searchTitle || id == configTitle) color = RGB(24, 56, 102);
-            else if (id == status) color = statusColor();
-            else if (id == lastRead || id == progressText) color = RGB(90, 98, 110);
-            else if (id == scanNote) color = RGB(154, 88, 0);
+            else if (id == progressText) color = RGB(90, 98, 110);
             SetTextColor(dc, color);
             return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
         }
@@ -1352,7 +1354,8 @@ private:
         return DefWindowProcW(hwnd_, message, wparam, lparam);
     }
     HWND hwnd_{}, tooltip_{};
-    HFONT font_{}, headingFont_{}, sectionFont_{};
+    HFONT font_{}, sectionFont_{};
+    std::array<std::wstring, 3> statusParts_;
     HBRUSH dirtyBrush_{}, infoBrush_{};
     RECT frames_[2]{};
     int middleX_{}, editing_{};

@@ -169,6 +169,58 @@ void scaleDialog(HWND dialog, int dpi) {
     std::this_thread::sleep_for(180ms);
     RedrawWindow(dialog,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE|RDW_ERASE);
 }
+
+void checkStatusBar(HWND w) {
+    const auto bar = GetDlgItem(w, 112);
+    wchar_t className[32]{};
+    GetClassNameW(bar, className, static_cast<int>(std::size(className)));
+    check(std::wstring_view(className) == STATUSCLASSNAMEW &&
+          SendMessageW(bar, SB_GETPARTS, 0, 0) == 3, "native three-part status bar");
+    RECT client{};
+    GetClientRect(w, &client);
+    MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
+    const auto footer = bounds(bar);
+    check(footer.left == client.left && footer.right == client.right &&
+          footer.bottom == client.bottom && footer.top < footer.bottom,
+          "status bar stays within the client bottom");
+    RECT part[3]{};
+    for (int i = 0; i < 3; ++i)
+        check(SendMessageW(bar, SB_GETRECT, i, reinterpret_cast<LPARAM>(&part[i])) != FALSE &&
+              part[i].left < part[i].right && (i == 0 || part[i].left >= part[i-1].right),
+              "status panes overlap or have no width");
+}
+
+void checkStatusUpdates(HWND w, bool english) {
+    const auto bar = GetDlgItem(w, 112);
+    const auto geometry = [&] {
+        std::vector<LONG> values;
+        for (int id : {106,112,128,200,201}) {
+            const auto rect = bounds(GetDlgItem(w,id));
+            values.insert(values.end(), {rect.left, rect.top, rect.right, rect.bottom});
+        }
+        values.push_back(GetWindowLongW(w,GWL_STYLE) & (WS_HSCROLL|WS_VSCROLL));
+        for (int axis : {SB_HORZ,SB_VERT}) {
+            SCROLLINFO info{};
+            info.cbSize = sizeof(info);
+            info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+            GetScrollInfo(w,axis,&info);
+            values.insert(values.end(), {info.nMin, info.nMax, static_cast<LONG>(info.nPage), info.nPos});
+        }
+        return values;
+    };
+    const auto original = geometry();
+    const auto progress = text(w,131);
+    SetDlgItemTextW(w,131,english ? L"Checked 508 / 508     Found 3" : L"已检查 508 / 508     发现 3");
+    for (const auto* note : {english ? L"Verifying devices that share an IP" : L"正在核验同 IP 设备",
+                            english ? L"Native discovery unavailable; used TCP search: permission denied" :
+                                      L"原生发现不可用，已使用 TCP 搜索：缺少权限", L""}) {
+        SendMessageW(bar, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(note));
+        const HWND last = GetDlgItem(w,128);
+        RedrawWindow(bar,nullptr,nullptr,RDW_UPDATENOW|RDW_INVALIDATE);
+        check(IsWindow(last) && geometry() == original, "search status changes content or scroll geometry");
+    }
+    SetDlgItemTextW(w,131,progress.c_str());
+}
 void checkLayout(HWND w, HWND list, int dpi) {
     auto r = [&](int id) { return bounds(GetDlgItem(w, id)); };
     const int gap = MulDiv(4, dpi, 96);
@@ -178,13 +230,28 @@ void checkLayout(HWND w, HWND list, int dpi) {
           r(103).top == r(101).top && r(103).bottom == r(101).bottom, "search port differs from closed combo");
     check(r(103).right == r(106).right && !(GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE), "search port placement");
     check(r(103).left-r(101).right <= MulDiv(13,dpi,96), "phantom custom subnet gap");
-    check(r(107).right < r(108).left && r(108).right < r(109).left && r(109).top==r(108).top &&
-          r(109).bottom==r(108).bottom && r(107).bottom==r(108).bottom,
-          "connection actions must share the endpoint row");
-    for (int id : {133,134}) check(std::abs((r(id).right-r(id).left)-(r(109).right-r(109).left))<=1 &&
-          std::abs((r(id).bottom-r(id).top)-(r(109).bottom-r(109).top))<=1,"equal maintenance buttons");
-    check(r(133).left>=r(112).right && r(134).left>=r(114).right &&
-          r(133).left==r(134).left && r(134).top>r(133).bottom, "maintenance actions beside status");
+    check(r(107).right < r(108).left && r(107).top == r(108).top &&
+          r(107).bottom == r(108).bottom && r(109).top > r(108).bottom &&
+          r(109).left == r(107).left && r(134).right == r(108).right,
+          "endpoint occupies a full row above the actions");
+    check(r(133).left > r(109).right && r(134).left > r(133).right &&
+          std::abs((r(133).left-r(109).right)-(r(134).left-r(133).right))<=1,
+          "equal maintenance gaps");
+    for (int id : {109,133,134}) {
+        const auto button = r(id);
+        check(button.top == r(109).top && button.bottom == r(109).bottom &&
+              button.right-button.left == r(109).right-r(109).left, "equal horizontal buttons");
+        const auto dc = GetDC(GetDlgItem(w,id));
+        const auto font = reinterpret_cast<HFONT>(SendDlgItemMessageW(w,id,WM_GETFONT,0,0));
+        const auto previous = SelectObject(dc,font);
+        const auto name = text(w,id);
+        SIZE extent{};
+        GetTextExtentPoint32W(dc,name.c_str(),static_cast<int>(name.size()),&extent);
+        SelectObject(dc,previous);
+        ReleaseDC(GetDlgItem(w,id),dc);
+        check(button.right-button.left >= extent.cx+MulDiv(16,dpi,96), "maintenance caption fits");
+    }
+    checkStatusBar(w);
     for (int id=140;id<145;++id) {
         check(r(id).left==r(140).left && r(id).right==r(140).right &&
               r(id).left>r(230+id-140).right, "hardware information columns");
@@ -196,11 +263,8 @@ void checkLayout(HWND w, HWND list, int dpi) {
         check(row.left==first.left && row.right==first.right && row.top>r(field-1).top, "network field grid");
     }
     check(r(122).left==first.left && r(122).right==first.right, "network apply alignment");
-    check(r(107).top==r(108).top && std::abs((r(109).right-r(107).left) -
+    check(std::abs((r(108).right-r(107).left) -
           (first.right-r(208).left))<=2, "unequal connection and settings columns");
-    const int buttonGap = MulDiv(12,dpi,96);
-    check(std::abs(r(133).top-r(109).bottom-buttonGap)<=1 &&
-          std::abs(r(134).top-r(133).bottom-buttonGap)<=1, "maintenance buttons evenly spaced");
     check(r(125).top>r(122).bottom && r(127).top>r(125).bottom &&
           r(125).left==first.left && r(127).left==first.left &&
           r(125).right==r(127).right && r(125).right<r(126).left &&
@@ -234,7 +298,7 @@ void checkLayout(HWND w, HWND list, int dpi) {
         return total<=c.right && total>=c.right-2 && !(GetWindowLongW(list,GWL_STYLE)&WS_HSCROLL);
     }, "horizontal list scrollbar or unfilled columns");
     std::cout << "DPI " << dpi << " filter gaps " << r(100).top-r(202).bottom << "/"
-              << r(101).top-r(203).bottom << " px, column widths " << r(109).right-r(107).left
+              << r(101).top-r(203).bottom << " px, column widths " << r(108).right-r(107).left
               << "/" << first.right-r(208).left << " px\n";
 }
 void copyDetails(HWND w) {
@@ -300,8 +364,9 @@ void viewportTests(HWND w) {
                 SendMessageW(w, WM_HSCROLL, SB_RIGHT, 0);
                 RECT client{}; GetClientRect(w, &client);
                 MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
+                checkStatusBar(w);
                 const auto bottom = bounds(GetDlgItem(w,128));
-                check(bottom.bottom <= client.bottom && bottom.right <= client.right, "bottom controls inaccessible");
+                check(bottom.bottom <= bounds(GetDlgItem(w,112)).top && bottom.right <= client.right, "bottom controls inaccessible");
                 SendMessageW(w, WM_VSCROLL, SB_TOP, 0);
                 SendMessageW(w, WM_HSCROLL, SB_LEFT, 0);
                 auto top = bounds(GetDlgItem(w,100));
@@ -331,7 +396,7 @@ void viewportTests(HWND w) {
         RECT client{}; GetClientRect(w,&client); MapWindowPoints(w,nullptr,reinterpret_cast<POINT*>(&client),2);
         const auto r=bounds(GetDlgItem(w,109));
         return info.hwndFocus==GetDlgItem(w,109) && r.left>=client.left && r.right<=client.right &&
-               r.top>=client.top && r.bottom<=client.bottom;
+               r.top>=client.top && r.bottom<=bounds(GetDlgItem(w,112)).top;
     }, "Tab focus was not scrolled into view");
     AttachThreadInput(GetCurrentThreadId(),ui,FALSE);
     SendMessageW(w,WM_VSCROLL,SB_TOP,0);
@@ -364,6 +429,7 @@ void exercise(HWND w) {
         for (int language : {500,501}) {
             SendMessageW(w,WM_COMMAND,language,0);
             checkLayout(w,list,dpi);
+            checkStatusUpdates(w,language==501);
             {
                 const auto suffix = std::to_wstring(dpi) + (language==500 ? L"-zh" : L"-en");
                 RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE);

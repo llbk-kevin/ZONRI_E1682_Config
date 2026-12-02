@@ -25,7 +25,7 @@ try {
     Wait-Until { (Text 104) -eq 'Stop search' } 'Start recommended search'
     Wait-Until { (Text 104) -eq 'Search' } 'Finish recommended search' 50
     $count = Text 131
-    $note = Text 132
+    $note = Status-Part 2
     if ($Expected -eq 'Granted') {
         if ($count -notmatch '508 / 508' -or $note) {throw "Elevated scan: $count / $note"}
     } elseif ($count -notmatch '254 / 508' -or $note -notmatch '192.168.1.0/24.*administrator' -or

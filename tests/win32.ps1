@@ -45,6 +45,36 @@ public static class E1682Smoke {
         SendMessage(GetDlgItem(parent, id), 0x000C, IntPtr.Zero, new StringBuilder(text));
     }
     [DllImport("user32.dll", EntryPoint="SendMessageW")] static extern IntPtr Msg(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr VirtualAllocEx(IntPtr process, IntPtr address, UIntPtr size, uint allocation, uint protection);
+    [DllImport("kernel32.dll")] static extern bool VirtualFreeEx(IntPtr process, IntPtr address, UIntPtr size, uint freeType);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] output, UIntPtr size, out UIntPtr read);
+    public static string StatusPart(IntPtr parent, int pane) {
+        IntPtr status = GetDlgItem(parent, 112);
+        if (status == IntPtr.Zero) return "";
+        uint id;
+        GetWindowThreadProcessId(status, out id);
+        IntPtr process = OpenProcess(0x18, false, id);
+        if (process == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        IntPtr buffer = IntPtr.Zero;
+        var bytes = new byte[2048];
+        var size = (UIntPtr)bytes.Length;
+        try {
+            buffer = VirtualAllocEx(process, IntPtr.Zero, size, 0x3000, 4);
+            if (buffer == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+            // SB_GETTEXTW uses an address in the target process.
+            int chars = Msg(status, 0x40D, (IntPtr)pane, buffer).ToInt32() & 0xffff;
+            if (chars >= bytes.Length / 2) throw new InvalidOperationException("Status pane exceeds test buffer");
+            UIntPtr read;
+            if (!ReadProcessMemory(process, buffer, bytes, size, out read))
+                throw new System.ComponentModel.Win32Exception();
+            return Encoding.Unicode.GetString(bytes, 0, chars * 2);
+        } finally {
+            if (buffer != IntPtr.Zero) VirtualFreeEx(process, buffer, UIntPtr.Zero, 0x8000);
+            CloseHandle(process);
+        }
+    }
     public static IntPtr Dialog(int pid,int marker) {
         IntPtr answer=IntPtr.Zero;
         EnumWindows(delegate(IntPtr h,IntPtr d) {
@@ -123,8 +153,9 @@ function Wait-Until([scriptblock]$Condition, [string]$Description, [int]$Seconds
         if (& $Condition) { return }
         Start-Sleep -Milliseconds 60
     } until ([DateTime]::UtcNow -ge $deadline)
-    throw "$Description; status=$([E1682Smoke]::Read($window, 112)); scan=$([E1682Smoke]::Read($window, 131))"
+    throw "$Description; status=$(Status-Part 0); scan=$(Text 131); details=$(Status-Part 2)"
 }
 function Click([int]$Id) { [E1682Smoke]::Click($window, $Id) }
+function Status-Part([int]$Pane) { [E1682Smoke]::StatusPart($window, $Pane) }
 function Text([int]$Id) { [E1682Smoke]::Read($window, $Id) }
 function Field([int]$Id, [string]$Value) { [E1682Smoke]::Write($window, $Id, $Value) }

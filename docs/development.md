@@ -23,7 +23,7 @@ cmake --build build --target portable
 
 CTest 的回环模拟板卡覆盖短读、超时、掉线、并发搜索期间连接、跨段计数和按项恢复。模拟传输将不同设备端点映射到回环监听器，用于核验改址后连接的是新端点。窗口测试还验证五项硬件信息的只读行为、全选与复制，实机脚本检查回读期间选择范围保留。窗口测试使用原生消息检查 96、120、144 DPI 布局、列表横纵滚动条、默认语言和进度状态，并以 1280×720、1920×1080 工作区模型核验居中与尺寸约束，在实际窗口验证小视口滚动和 Tab 焦点可见性。更新测试记录查询与浏览器调用，覆盖同版、新版、本地领先和网络失败。
 
-运行以下命令可以在构建目录生成简体中文和 English 的 96、120、144 DPI 窗口图。测试通过 Win32 缩放消息检查主窗口、关于和恢复窗口，在本机各显示器工作区边缘检查弹窗位置。默认的 CTest 运行不保存图片。
+运行以下命令可以在构建目录生成简体中文和 English 的 96、120、144 DPI 窗口图。测试通过 Win32 缩放消息检查主窗口、关于和恢复窗口，在本机各显示器工作区边缘检查弹窗位置。默认的 CTest 运行不保存图片。窗口测试同时检查原生底栏停靠和状态变化时的滚动范围，并验证三个连接操作按钮和各 DPI 下的字体尺寸。
 
 ```powershell
 $env:E1682_SCREENSHOTS = Join-Path $PWD 'build\screenshots\dpi'
@@ -44,7 +44,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/startup_acce
 
 在板卡当前量程为 ±10 V 时，可为 `ui_smoke.ps1` 加上 `-VerifyRangeRestore` 验证单项恢复。若板卡当前使用其他地址，通过 `-DeviceIp` 指定原地址，`-AlternateIp` 指定测试期间暂用的空闲地址。
 
-以下命令截取维护机当前 DPI 下的实际 EXE。截图来自程序自己的窗口，包括鼠标移入前及遮挡恢复后的两个下拉框。省略 `-DeviceIp` 时只检查未连接的界面及关于窗口。
+以下命令截取维护机当前 DPI 下的实际 EXE。截图来自程序自己的窗口，包括鼠标移入前及遮挡恢复后的两个下拉框。省略 `-DeviceIp` 时只检查未连接的界面及关于窗口。以管理员身份运行并加上 `-VerifySearchStatus`，还会保存推荐搜索进入原生核验前后和完成时的窗口，并核对几何位置、候选数和滚动范围。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/ui_capture.ps1 -OutputDirectory build\screenshots\device -DeviceIp 192.168.0.23
