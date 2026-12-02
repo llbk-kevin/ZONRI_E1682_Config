@@ -403,6 +403,46 @@ void viewportTests(HWND w) {
     SendMessageW(w,WM_HSCROLL,SB_LEFT,0);
     SetDlgItemTextW(w,107,L"192.168.1.250");
 }
+void resizeSweep(HWND w, HWND list, int dpi) {
+    const auto original = bounds(w);
+    const auto resize = [&](int width, int height) {
+        SetWindowPos(w, nullptr, 0, 0, MulDiv(width, dpi, 96), MulDiv(height, dpi, 96),
+                     SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+    };
+    SetDlgItemTextW(w,107,L"192.168.0.022");
+    SendMessageW(w, WM_ENTERSIZEMOVE, 0, 0);
+    for (const auto size : {SIZE{700,540}, SIZE{850,590}, SIZE{960,720}, SIZE{810,560}, SIZE{640,450}, SIZE{970,730}}) {
+        resize(size.cx, size.cy);
+        wait([&] {
+            RECT client{};
+            GetClientRect(w, &client);
+            MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
+            const auto footer = bounds(GetDlgItem(w,112));
+            return footer.right == client.right && footer.bottom == client.bottom;
+        }, "resize handling");
+        checkStatusBar(w);
+    }
+    SendMessageW(w, WM_EXITSIZEMOVE, 0, 0);
+    ShowWindow(w, SW_MAXIMIZE);
+    wait([&] { return IsZoomed(w) != FALSE; }, "maximize during resize sweep");
+    checkStatusBar(w);
+    ShowWindow(w, SW_RESTORE);
+    wait([&] { return !IsZoomed(w) && !IsIconic(w); }, "restore during resize sweep");
+    SetWindowPos(w, nullptr, original.left, original.top, original.right - original.left, original.bottom - original.top,
+                 SWP_NOACTIVATE | SWP_NOZORDER);
+    SendMessageW(w, WM_HSCROLL, SB_LEFT, 0);
+    SendMessageW(w, WM_VSCROLL, SB_TOP, 0);
+    wait([&] {
+        RECT client{};
+        GetClientRect(list, &client);
+        int total = 0;
+        for (int i = 0; i < 4; ++i) total += ListView_GetColumnWidth(list,i);
+        return total == std::max<LONG>(0, client.right - 1) && !(GetWindowLongW(list,GWL_STYLE) & WS_HSCROLL);
+    }, "final list columns after resize");
+    check(text(w,107)==L"192.168.0.022", "resize and maximize overwrote pending text");
+    SetDlgItemTextW(w,107,L"192.168.1.250");
+}
+
 void checkDialogButtons(HWND dialog, int dpi, std::initializer_list<int> ids);
 void exercise(HWND w) {
     check(text(w,109)==L"连接" && GetMenuItemCount(GetMenu(w))==3, "Chinese startup and native menu");
@@ -430,6 +470,7 @@ void exercise(HWND w) {
             SendMessageW(w,WM_COMMAND,language,0);
             checkLayout(w,list,dpi);
             checkStatusUpdates(w,language==501);
+            resizeSweep(w,list,dpi);
             {
                 const auto suffix = std::to_wstring(dpi) + (language==500 ? L"-zh" : L"-en");
                 RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE);
@@ -493,7 +534,9 @@ void exercise(HWND w) {
     check(SendDlgItemMessageW(w, 100, CB_GETCOUNT, 0, 0) >= 0, "adapter refresh");
     SetWindowTextW(GetDlgItem(w, 107), L"bad-ip");
     SendMessageW(w, WM_COMMAND, 109, 0);
-    check(text(w, 112).find(L"IPv4") != std::wstring::npos, "invalid host error status");
+    wchar_t error[1024]{};
+    SendDlgItemMessageW(w,112,SB_GETTEXTW,0,reinterpret_cast<LPARAM>(error));
+    check(std::wstring_view(error).find(L"IPv4") != std::wstring_view::npos, "invalid host error status");
     SetWindowTextW(GetDlgItem(w, 107), L"192.168.1.250");
 }
 void checkDialogButtons(HWND dialog, int dpi, std::initializer_list<int> ids) {
