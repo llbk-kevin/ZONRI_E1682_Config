@@ -209,12 +209,81 @@ void checkLayout(HWND w, HWND list, int dpi) {
               << r(101).top-r(203).bottom << " px, column widths " << r(109).right-r(107).left
               << "/" << first.right-r(208).left << " px\n";
 }
+void viewportTests(HWND w) {
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &monitor);
+    const auto initial = bounds(w);
+    check(initial.left >= monitor.rcWork.left && initial.top >= monitor.rcWork.top &&
+          initial.right <= monitor.rcWork.right && initial.bottom <= monitor.rcWork.bottom, "startup outside work area");
+    for (const auto screen : {SIZE{1280, 720}, SIZE{1920, 1080}}) {
+        // Reserve a taskbar and also exercise a secondary monitor with a negative origin.
+        const RECT work{-screen.cx, 40, 0, screen.cy};
+        for (const int dpi : {96, 120, 144}) {
+            RECT proposed{0, 0, MulDiv(896, dpi, 96), MulDiv(660, dpi, 96)};
+            const auto centered = fitWindowToWorkArea(proposed, work, true);
+            check(centered.left >= work.left && centered.top >= work.top && centered.right <= work.right &&
+                  centered.bottom <= work.bottom, "small-screen work area containment");
+            check(std::abs(centered.left + centered.right - work.left - work.right) <= 1 &&
+                  std::abs(centered.top + centered.bottom - work.top - work.bottom) <= 1, "startup screen centering");
+            RECT actual{monitor.rcWork.left, monitor.rcWork.top,
+                        monitor.rcWork.left + centered.right - centered.left,
+                        monitor.rcWork.top + centered.bottom - centered.top};
+            SendMessageW(w, WM_DPICHANGED, MAKELONG(dpi,dpi), reinterpret_cast<LPARAM>(&actual));
+            for (int language : {500,501}) {
+                SendMessageW(w, WM_COMMAND, language, 0);
+                SendMessageW(w, WM_VSCROLL, SB_BOTTOM, 0);
+                SendMessageW(w, WM_HSCROLL, SB_RIGHT, 0);
+                RECT client{}; GetClientRect(w, &client);
+                MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
+                const auto bottom = bounds(GetDlgItem(w,128));
+                check(bottom.bottom <= client.bottom && bottom.right <= client.right, "bottom controls inaccessible");
+                SendMessageW(w, WM_VSCROLL, SB_TOP, 0);
+                SendMessageW(w, WM_HSCROLL, SB_LEFT, 0);
+                auto top = bounds(GetDlgItem(w,100));
+                check(top.top >= client.top && top.left >= client.left, "top controls inaccessible");
+                SetDlgItemTextW(w,107,L"192.168.0.022");
+                SendMessageW(w, WM_MOUSEWHEEL, MAKEWPARAM(0,-WHEEL_DELTA), 0);
+                check(text(w,107)==L"192.168.0.022", "scrolling overwrote input");
+                SendMessageW(w, WM_VSCROLL, SB_TOP, 0);
+                if (screenshots) saveWindow(w,L"viewport-"+std::to_wstring(screen.cx)+L"-"+
+                    std::to_wstring(dpi)+(language==500?L"-zh":L"-en"));
+            }
+        }
+    }
+    // A small viewport must expose both scrollbars; keyboard focus reveals offscreen fields.
+    RECT small{monitor.rcWork.left, monitor.rcWork.top, monitor.rcWork.left+620, monitor.rcWork.top+460};
+    SendMessageW(w, WM_DPICHANGED, MAKELONG(144,144), reinterpret_cast<LPARAM>(&small));
+    check((GetWindowLongW(w,GWL_STYLE)&(WS_HSCROLL|WS_VSCROLL))==(WS_HSCROLL|WS_VSCROLL), "small viewport scrollbar axes");
+    ShowWindow(w, SW_SHOWNOACTIVATE);
+    const DWORD ui = GetWindowThreadProcessId(w,nullptr);
+    check(AttachThreadInput(GetCurrentThreadId(),ui,TRUE), "attach keyboard test thread");
+    SetFocus(GetDlgItem(w,108));
+    PostMessageW(GetDlgItem(w,108),WM_KEYDOWN,VK_TAB,1);
+    wait([&] {
+        GUITHREADINFO info{}; info.cbSize=sizeof(info);
+        GetGUIThreadInfo(ui,&info);
+        RECT client{}; GetClientRect(w,&client); MapWindowPoints(w,nullptr,reinterpret_cast<POINT*>(&client),2);
+        const auto r=bounds(GetDlgItem(w,109));
+        return info.hwndFocus==GetDlgItem(w,109) && r.left>=client.left && r.right<=client.right &&
+               r.top>=client.top && r.bottom<=client.bottom;
+    }, "Tab focus was not scrolled into view");
+    AttachThreadInput(GetCurrentThreadId(),ui,FALSE);
+    SendMessageW(w,WM_VSCROLL,SB_TOP,0);
+    SendMessageW(w,WM_HSCROLL,SB_LEFT,0);
+    SetDlgItemTextW(w,107,L"192.168.1.250");
+}
 void exercise(HWND w) {
     check(text(w,109)==L"连接" && GetMenuItemCount(GetMenu(w))==3, "Chinese startup and native menu");
     check(GetMenuItemCount(GetSubMenu(GetMenu(w), 0)) == 2, "settings menu items");
     for (int id : {103, 108, 117})
         check((GetWindowLongW(GetDlgItem(w, id), GWL_STYLE) & ES_NUMBER) != 0, "numeric port style");
     checkIcons(w);
+    const auto startup = bounds(w);
+    MONITORINFO startupMonitor{}; startupMonitor.cbSize=sizeof(startupMonitor);
+    GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST), &startupMonitor);
+    check(std::abs(startup.left+startup.right-startupMonitor.rcWork.left-startupMonitor.rcWork.right)<=1 &&
+          std::abs(startup.top+startup.bottom-startupMonitor.rcWork.top-startupMonitor.rcWork.bottom)<=1, "initial window center");
     HWND list = GetDlgItem(w,106);
     for (int i = 0; i < 22; ++i) {
         LVITEMW row{}; row.mask = LVIF_TEXT; row.iItem = i; row.pszText = const_cast<wchar_t*>(L"test");
@@ -251,6 +320,7 @@ void exercise(HWND w) {
             check(std::count(details.begin(),details.end(),L'—')==5,"offline identity placeholders");
         }
     }
+    viewportTests(w);
     check(!(GetWindowLongW(GetDlgItem(w,130),GWL_STYLE)&WS_VISIBLE) &&
            (GetWindowLongW(GetDlgItem(w,136),GWL_STYLE)&WS_VISIBLE), "idle progress has no active animation");
     check(lookups==0 && opens==0,"startup triggered network or browser");
