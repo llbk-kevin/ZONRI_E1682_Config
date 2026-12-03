@@ -40,6 +40,9 @@ std::wstring read(HWND control) {
     value.resize(static_cast<std::size_t>(count));
     return value;
 }
+int readBuffer(HWND control, wchar_t* buffer, int capacity) {
+    return GetWindowTextW(control, buffer, capacity);
+}
 std::optional<std::uint16_t> portNumber(const std::wstring& value) {
     if (value.empty() || value.size() > 5 || value.find_first_not_of(L"0123456789") != std::wstring::npos)
         return {};
@@ -76,7 +79,10 @@ public:
         DeleteObject(sectionFont_);
         DeleteObject(dirtyBrush_);
         DeleteObject(infoBrush_);
-        if (resizeTheme_) CloseThemeData(resizeTheme_);
+        DeleteObject(borderPen_);
+        DeleteObject(dividerPen_);
+        releasePreviewSurface();
+        closePreviewThemes();
     }
     void centerAtStartup(const RECT& work) {
         RECT bounds{0, 0, scale(minimum_.cx), scale(minimum_.cy) + statusBarHeight()};
@@ -164,14 +170,13 @@ private:
         if (message == WM_SETFOCUS)
             PostMessageW(self->hwnd_, revealFocus, reinterpret_cast<WPARAM>(child), 0);
         const int id = GetDlgCtrlID(child);
-        if (self->sizing_ && (message == WM_PRINT || message == WM_PRINTCLIENT) && self->previewBounds(id))
+        if (self->sizing_ && id >= 0 && id <= lastControl && self->masked_[id] &&
+            (message == WM_PRINT || message == WM_PRINTCLIENT))
             return 0;
         if (self->sizing_ && (message == WM_ENABLE || message == CB_SETCURSEL || message == CB_RESETCONTENT ||
-                             message == WM_SETFOCUS || message == WM_KILLFOCUS)) {
-            if (const auto* preview = self->previewBounds(id))
-                InvalidateRect(self->hwnd_, preview, FALSE);
-        }
-        if (id == results && ((message == WM_SIZE && std::max(0, LOWORD(l) - 1) != self->columnWidth_) ||
+                             message == WM_SETFOCUS || message == WM_KILLFOCUS))
+            self->markPreviewDirty();
+        if (!self->sizing_ && id == results && ((message == WM_SIZE && std::max(0, LOWORD(l) - 1) != self->columnWidth_) ||
             (message == WM_STYLECHANGED && static_cast<int>(w) == GWL_STYLE &&
              ((reinterpret_cast<STYLESTRUCT*>(l)->styleOld ^ reinterpret_cast<STYLESTRUCT*>(l)->styleNew) & WS_VSCROLL))))
             self->requestColumnFit();
@@ -281,8 +286,12 @@ private:
                 : L"点击“搜索”发现设备，双击结果即可连接 / Click Search to discover devices, then double-click a result to connect"));
         if (emptyHint_ != hint) {
             emptyHint_ = hint;
-            if (hits_.empty()) InvalidateRect(control(results), nullptr, TRUE);
+            if (hits_.empty()) {
+                if (sizing_) markPreviewDirty();
+                else InvalidateRect(control(results), nullptr, TRUE);
+            }
         }
+        markPreviewDirty();
     }
     int statusBarHeight() const {
         return footerHeight_;
@@ -300,6 +309,7 @@ private:
         // Native pane zero is the leading margin.
         SendDlgItemMessageW(hwnd_, statusBar, SB_SETTEXTW, part + 1, value);
         SendDlgItemMessageW(hwnd_, statusBar, SB_SETTIPTEXTW, part + 1, value);
+        markPreviewDirty();
     }
     void renderStatus() {
         auto text = tr(statusText_);
@@ -399,11 +409,14 @@ private:
         arrange();
     }
     void create() {
+        QueryPerformanceFrequency(&qpcFreq_);
         const auto workers = portNumber(preference(L"ScanWorkers"));
         const auto interval = portNumber(preference(L"ScanIntervalMs"));
         if (workers && interval && ScanSettings{*workers, *interval}.valid()) scanSettings_ = {*workers, *interval};
         dirtyBrush_ = CreateSolidBrush(RGB(255, 250, 232));
         infoBrush_ = CreateSolidBrush(RGB(246, 248, 250));
+        borderPen_ = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_3DSHADOW));
+        dividerPen_ = CreatePen(PS_SOLID, 1, RGB(218, 222, 228));
         tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                                    WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                                    CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -511,7 +524,7 @@ private:
             SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, scale(300));
         }
         setWindowIcons(hwnd_, dpi_);
-        if (sizing_) refreshResizeTheme();
+        if (sizing_) openPreviewThemes();
         measureLayout();
         if (suggested) {
             applyingDpiBounds_ = true;
@@ -520,7 +533,11 @@ private:
             applyingDpiBounds_ = false;
         }
         arrange();
-        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        if (!sizing_) RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        else {
+            previewDirty_ = true;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
     }
     int scale(int value) const { return MulDiv(value, dpi_, 96); }
     int logical(int pixels) const { return MulDiv(pixels, 96, dpi_); }
@@ -584,8 +601,10 @@ private:
         GetWindowRect(ListView_GetHeader(list), &measured);
         const int rowHeight = HIWORD(ListView_ApproximateViewRect(list, -1, -1, 5)) -
                               HIWORD(ListView_ApproximateViewRect(list, -1, -1, 4));
-        metrics_.listMinimum = logicalCeiling(measured.bottom - measured.top +
-            5 * (rowHeight > 0 ? rowHeight : scale(metrics_.line + 6)) + 2 * GetSystemMetricsForDpi(SM_CYEDGE, dpi_));
+        metrics_.headerHeight = static_cast<int>(measured.bottom - measured.top);
+        metrics_.rowHeight = rowHeight > 0 ? rowHeight : scale(metrics_.line + 6);
+        metrics_.listMinimum = logicalCeiling(metrics_.headerHeight +
+            5 * metrics_.rowHeight + 2 * GetSystemMetricsForDpi(SM_CYEDGE, dpi_));
         metrics_.verticalBar = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_);
         metrics_.horizontalBar = GetSystemMetricsForDpi(SM_CYHSCROLL, dpi_);
 
@@ -602,100 +621,12 @@ private:
         metrics_.adapterHeight = closedHeight(adapter, 220);
         metrics_.filterHeight = closedHeight(scope, 180);
         metrics_.rangeHeight = closedHeight(range, 140);
+        updateMinimum();
         for (auto& entry : placements_) entry.reset();
     }
-    struct ComboPreview {
-        int id;
-        std::optional<RECT> bounds;
-    };
-    RECT* previewBounds(int id) {
-        for (auto& combo : resizeCombos_)
-            if (combo.id == id && combo.bounds) return &*combo.bounds;
-        return nullptr;
-    }
-    int closedComboHeight(int id) const {
-        if (id == adapter) return metrics_.adapterHeight;
-        return id == range ? metrics_.rangeHeight : metrics_.filterHeight;
-    }
-    void refreshResizeTheme() {
-        if (resizeTheme_) CloseThemeData(resizeTheme_);
-        resizeTheme_ = sizing_ && !highContrast() ? OpenThemeData(hwnd_, L"COMBOBOX") : nullptr;
-    }
-    void beginResize() {
-        sizing_ = true;
-        refreshResizeTheme();
-        // Moving a closed combo also resizes its list window. Mask it until the sizing loop ends.
-        for (auto& preview : resizeCombos_) {
-            const HWND combo = control(preview.id);
-            if (!placements_[preview.id] || SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)) continue;
-            const auto emptyRegion = CreateRectRgn(0, 0, 0, 0);
-            if (!emptyRegion) continue;
-            if (!SetWindowRgn(combo, emptyRegion, FALSE)) {
-                DeleteObject(emptyRegion);
-                continue;
-            }
-            preview.bounds = placements_[preview.id];
-            preview.bounds->bottom = preview.bounds->top + closedComboHeight(preview.id);
-            InvalidateRect(hwnd_, &*preview.bounds, TRUE);
-        }
-    }
-    void endResize() {
-        if (!sizing_) return;
-        sizing_ = false;
-        refreshResizeTheme();
-        for (auto& preview : resizeCombos_) {
-            if (!preview.bounds) continue;
-            InvalidateRect(hwnd_, &*preview.bounds, TRUE);
-        }
-        arrange();
-        for (auto& preview : resizeCombos_) {
-            if (!preview.bounds) continue;
-            preview.bounds.reset();
-            SetWindowRgn(control(preview.id), nullptr, TRUE);
-        }
-        if (scrollbar_[SB_HORZ][0] || scrollbar_[SB_VERT][0])
-            RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_NOCHILDREN);
-    }
-    void paintResizeCombos(HDC dc) const {
-        if (!sizing_) return;
-        for (const auto& preview : resizeCombos_) {
-            if (!preview.bounds || !RectVisible(dc, &*preview.bounds)) continue;
-            const RECT box = *preview.bounds;
-            const HWND combo = control(preview.id);
-            const bool enabled = IsWindowEnabled(combo);
-            RECT arrow = box;
-            arrow.left = std::max(arrow.left, arrow.right - metrics_.verticalBar);
-            if (resizeTheme_ &&
-                SUCCEEDED(DrawThemeBackground(resizeTheme_, dc, CP_READONLY, enabled ? CBRO_NORMAL : CBRO_DISABLED, &box, nullptr))) {
-                DrawThemeBackground(resizeTheme_, dc, CP_DROPDOWNBUTTONRIGHT, enabled ? CBXSR_NORMAL : CBXSR_DISABLED, &arrow, nullptr);
-            } else {
-                FillRect(dc, &box, GetSysColorBrush(enabled ? COLOR_WINDOW : COLOR_BTNFACE));
-                FrameRect(dc, &box, GetSysColorBrush(COLOR_3DSHADOW));
-                InflateRect(&arrow, -1, -1);
-                DrawFrameControl(dc, &arrow, DFC_SCROLL, DFCS_SCROLLCOMBOBOX | (enabled ? 0 : DFCS_INACTIVE));
-            }
-            RECT text{box.left + scale(4), box.top + 1, arrow.left - scale(3), box.bottom - 1};
-            const auto value = read(combo);
-            const auto oldFont = SelectObject(dc, font_);
-            const int oldMode = SetBkMode(dc, TRANSPARENT);
-            const auto color = SetTextColor(dc, GetSysColor(enabled ? COLOR_WINDOWTEXT : COLOR_GRAYTEXT));
-            DrawTextW(dc, value.c_str(), static_cast<int>(value.size()), &text,
-                      DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-            if (enabled && GetFocus() == combo) DrawFocusRect(dc, &text);
-            SetTextColor(dc, color);
-            SetBkMode(dc, oldMode);
-            SelectObject(dc, oldFont);
-        }
-    }
-    void arrange() {
-        if (arranging_ || !font_ || !control(rateApply) || IsIconic(hwnd_)) return;
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        if (!client.right || !client.bottom) return;
-        arranging_ = true;
+    void updateMinimum() {
         const int x = edge + inset;
         const int line = metrics_.line, titleHeight = metrics_.titleHeight, field = metrics_.field;
-        const int readWidth = metrics_.readWidth;
         const int rowPitch = field + 7;
         const int connectionY = line + 5;
         const int buttonsY = connectionY + field + gap;
@@ -708,86 +639,58 @@ private:
         minimum_ = {std::max(baseWidth, 2 * (x + inset + 3 * metrics_.actionWidth + 2 * gap)),
             std::max(baseHeight, listY + metrics_.listMinimum + 10 +
             sectionGap + titleHeight + 8 + bodyHeight + edge + inset)};
+    }
+    struct LayoutPlan {
+        std::array<std::optional<RECT>, lastControl + 1> rects;
+        RECT frames[2]{};
+        int middleX{};
+        RECT viewport{};
+        RECT statusRect{};
+        std::array<int, 5> footerParts{};
+        int contentWidthPx{}, contentHeightPx{};
+        bool custom{};
+    };
+    LayoutPlan computeLayout(RECT client, bool horizontal, bool vertical, bool clampScroll) {
+        LayoutPlan plan{};
+        const int x = edge + inset;
+        const int line = metrics_.line, titleHeight = metrics_.titleHeight, field = metrics_.field;
+        const int rowPitch = field + 7;
+        const int connectionY = line + 5;
+        const int buttonsY = connectionY + field + gap;
+        const int networkApplyY = 5 * rowPitch;
+        const int detailsY = std::max(buttonsY + field + gap, networkApplyY + field + gap - 3 * rowPitch);
+        const int bodyHeight = detailsY + 4 * rowPitch + field;
+        const int filtersY = titleTop + titleHeight + 7;
+        const int controlsY = filtersY + line + 5;
+        const int searchY = controlsY + field + 8, listY = searchY + field + 8;
 
-        const DWORD oldStyle = GetWindowLongW(hwnd_, GWL_STYLE);
-        const bool oldHorizontal = (oldStyle & WS_HSCROLL) != 0, oldVertical = (oldStyle & WS_VSCROLL) != 0;
-        const int availableWidth = client.right + (oldVertical ? metrics_.verticalBar : 0);
-        const int availableHeight = client.bottom - statusBarHeight() + (oldHorizontal ? metrics_.horizontalBar : 0);
-        bool horizontal = false, vertical = false;
-        for (int pass = 0; pass < 3; ++pass) {
-            horizontal = availableWidth - (vertical ? metrics_.verticalBar : 0) < scale(minimum_.cx);
-            vertical = availableHeight - (horizontal ? metrics_.horizontalBar : 0) < scale(minimum_.cy);
-        }
-        if (horizontal != oldHorizontal || vertical != oldVertical) {
-            // Submit both axes as one frame change. The nested WM_SIZE is covered by this layout.
-            const LONG bars = (horizontal ? WS_HSCROLL : 0) | (vertical ? WS_VSCROLL : 0);
-            SetWindowLongW(hwnd_, GWL_STYLE, (oldStyle & ~(WS_HSCROLL | WS_VSCROLL)) | bars);
-            SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_DEFERERASE);
-        }
-        GetClientRect(hwnd_, &client);
-        if (footerClient_.cx != client.right || footerClient_.cy != client.bottom) {
-            SendDlgItemMessageW(hwnd_, statusBar, WM_SIZE, 0, 0);
-            footerClient_ = {client.right, client.bottom};
-        }
         client.bottom = std::max<LONG>(0, client.bottom - statusBarHeight());
+        plan.viewport = client;
+        plan.statusRect = {0, client.bottom, client.right, client.bottom + statusBarHeight()};
         const int statusWidth = client.right;
         const int margin = metrics_.footerInset;
-        const int readPart = std::min(readWidth, (statusWidth - margin) / 3);
+        const int readPart = std::min(metrics_.readWidth, (statusWidth - margin) / 3);
         const int connectionPart = margin + (statusWidth - margin - readPart) * 2 / 5;
         const int pathWidth = std::min(scale(142), statusWidth / 4);
-        const std::array parts{margin, connectionPart, connectionPart + readPart, statusWidth - pathWidth, -1};
-        if (parts != footerParts_) {
-            SendDlgItemMessageW(hwnd_, statusBar, SB_SETPARTS, parts.size(), reinterpret_cast<LPARAM>(parts.data()));
-            if (footerParts_.back() != -1)
-                SendDlgItemMessageW(hwnd_, statusBar, SB_SETTEXTW, SBT_NOBORDERS, reinterpret_cast<LPARAM>(L""));
-            footerParts_ = parts;
-        }
+        plan.footerParts = {margin, connectionPart, connectionPart + readPart, statusWidth - pathWidth, -1};
+
         const int width = std::max<int>(minimum_.cx, client.right * 96 / static_cast<int>(dpi_));
         const int height = std::max<int>(minimum_.cy, client.bottom * 96 / static_cast<int>(dpi_));
+        plan.contentWidthPx = scale(width);
+        plan.contentHeightPx = scale(height);
+        const LONG sx = horizontal ? std::clamp<LONG>(scroll_.x, 0, std::max<LONG>(0, plan.contentWidthPx - client.right)) : 0;
+        const LONG sy = vertical ? std::clamp<LONG>(scroll_.y, 0, std::max<LONG>(0, plan.contentHeightPx - client.bottom)) : 0;
+        if (clampScroll) {
+            scroll_.x = sx;
+            scroll_.y = sy;
+        }
+
         const int right = width - x, mid = width / 2;
         const int col = mid - inset - x, rx = right - col;
-        auto updateScroll = [&](int bar, bool visible, int content, int page, LONG& position) {
-            position = std::clamp<LONG>(position, 0, std::max(0, content - page));
-            auto& previous = scrollbar_[bar];
-            if (!visible) {
-                previous = {};
-                position = 0;
-                return;
-            }
-            const std::array<int,3> shape{content, page, position};
-            if (shape == previous) return;
-            SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS, 0, content - 1,
-                            static_cast<UINT>(page), position, 0};
-            // The size message already repaints the non-client frame during sizing.
-            SetScrollInfo(hwnd_, bar, &info, !sizing_);
-            previous = shape;
+        const auto placePixels = [&](int id, int px, int py, int cw, int ch) {
+            plan.rects[id] = RECT{px - sx, py - sy, px - sx + cw, py - sy + ch};
         };
-        updateScroll(SB_HORZ, horizontal, scale(width), client.right, scroll_.x);
-        updateScroll(SB_VERT, vertical, scale(height), client.bottom, scroll_.y);
-        struct Move { int id; std::optional<RECT> old; };
-        std::array<Move, lastControl + 1> moves{};
-        unsigned moveCount = 0;
-        const auto placePixels = [&](int id, int x, int y, int cw, int ch) {
-            const RECT rect{x - scroll_.x, y - scroll_.y, x - scroll_.x + cw, y - scroll_.y + ch};
-            auto& previous = placements_[id];
-            if (sizing_) {
-                if (auto* preview = previewBounds(id)) {
-                    RECT closed = rect;
-                    closed.bottom = closed.top + closedComboHeight(id);
-                    if (!EqualRect(preview, &closed)) {
-                        InvalidateRect(hwnd_, preview, TRUE);
-                        InvalidateRect(hwnd_, &closed, TRUE);
-                        *preview = closed;
-                    }
-                    return;
-                }
-            }
-            if (previous && EqualRect(&*previous, &rect)) return;
-            moves[moveCount++] = {id, previous};
-            previous = rect;
-        };
-        auto place = [&](int id, int left, int top, int w, int h) {
+        const auto place = [&](int id, int left, int top, int w, int h) {
             placePixels(id, scale(left), scale(top), scale(left + w) - scale(left), scale(top + h) - scale(top));
         };
         const auto heading = [&](int id, int y) {
@@ -795,13 +698,7 @@ private:
         };
 
         const bool custom = selection(scope) == 2;
-        const bool customChanged = custom != customVisible_;
-        if (customChanged && !custom) {
-            for (int id : {cidrLabel, subnet}) {
-                ShowWindow(control(id), SW_HIDE);
-                if (placements_[id]) InvalidateRect(hwnd_, &*placements_[id], TRUE);
-            }
-        }
+        plan.custom = custom;
         constexpr int portWidth = 84, subnetWidth = 148;
         const int portX = right - portWidth, cidrX = portX - gap - subnetWidth;
         const int filtersWidth = (custom ? cidrX : portX) - gap - x;
@@ -820,10 +717,9 @@ private:
         placePixels(searchPort, scale(portX), scale(controlsY), scale(right) - scale(portX), metrics_.filterHeight);
         place(search, x, searchY, 108, field);
         const int barX = x + 108 + gap, countX = right - 224;
-        for (int id : {progressBar, progressStill}) place(id, barX, searchY + (field - 14) / 2, countX - gap - barX, 14);
+        place(scanning_ ? progressBar : progressStill, barX, searchY + (field - 14) / 2, countX - gap - barX, 14);
         place(progressText, countX, searchY + (field - line) / 2, right - countX, line);
 
-        // Anchor the settings grid to the bottom; the list receives any extra window height.
         const int bodyY = height - edge - inset - bodyHeight;
         const int titleY = bodyY - titleHeight - 8;
         const int searchBottom = titleY - sectionGap;
@@ -873,11 +769,616 @@ private:
         placePixels(rangeApply, scale(applyX), scale(rangeY), scale(right) - scale(applyX), metrics_.rangeHeight);
         placePixels(rateApply, scale(applyX), scale(rateY), scale(right) - scale(applyX), metrics_.rangeHeight);
 
-        const RECT newFrames[]{
-            {scale(edge), scale(titleTop + titleHeight / 2), scale(width - edge), scale(searchBottom)},
-            {scale(edge), scale(titleY + titleHeight / 2), scale(width - edge), scale(height - edge)}
+        plan.frames[0] = {scale(edge), scale(titleTop + titleHeight / 2), scale(width - edge), scale(searchBottom)};
+        plan.frames[1] = {scale(edge), scale(titleY + titleHeight / 2), scale(width - edge), scale(height - edge)};
+        OffsetRect(&plan.frames[0], -sx, -sy);
+        OffsetRect(&plan.frames[1], -sx, -sy);
+        plan.middleX = scale(mid) - sx;
+        return plan;
+    }
+    int closedComboHeight(int id) const {
+        if (id == adapter) return metrics_.adapterHeight;
+        return id == range ? metrics_.rangeHeight : metrics_.filterHeight;
+    }
+    void openPreviewThemes() {
+        closePreviewThemes();
+        if (!sizing_ || highContrast()) return;
+        comboTheme_ = OpenThemeData(hwnd_, L"COMBOBOX");
+        headerTheme_ = OpenThemeData(hwnd_, L"HEADER");
+        progressTheme_ = OpenThemeData(hwnd_, L"PROGRESS");
+        statusTheme_ = OpenThemeData(hwnd_, L"STATUS");
+    }
+    void closePreviewThemes() {
+        for (HTHEME* theme : {&comboTheme_, &headerTheme_, &progressTheme_, &statusTheme_}) {
+            if (*theme) {
+                CloseThemeData(*theme);
+                *theme = nullptr;
+            }
+        }
+    }
+    void releasePreviewSurface() {
+        if (previewDC_ && previewOldBmp_) {
+            SelectObject(previewDC_, previewOldBmp_);
+            previewOldBmp_ = nullptr;
+        }
+        if (previewBmp_) {
+            DeleteObject(previewBmp_);
+            previewBmp_ = nullptr;
+        }
+        if (previewDC_) {
+            DeleteDC(previewDC_);
+            previewDC_ = nullptr;
+        }
+        previewCap_ = {};
+    }
+    bool ensurePreviewSurface(HDC refDC, int cw, int ch) {
+        if (cw <= 0 || ch <= 0) return false;
+        if (!previewDC_) previewDC_ = CreateCompatibleDC(refDC);
+        if (!previewDC_) return false;
+        if (!previewBmp_ || previewCap_.cx < cw || previewCap_.cy < ch) {
+            const int capW = std::max<int>(previewCap_.cx, ((cw + 63) / 64) * 64);
+            const int capH = std::max<int>(previewCap_.cy, ((ch + 63) / 64) * 64);
+            HBITMAP fresh = CreateCompatibleBitmap(refDC, capW, capH);
+            if (!fresh) return false;
+            if (previewOldBmp_) SelectObject(previewDC_, previewOldBmp_);
+            if (previewBmp_) DeleteObject(previewBmp_);
+            previewBmp_ = fresh;
+            previewOldBmp_ = SelectObject(previewDC_, previewBmp_);
+            previewCap_ = {capW, capH};
+            previewDirty_ = true;
+        }
+        return true;
+    }
+    void markPreviewDirty() {
+        if (!sizing_) return;
+        previewDirty_ = true;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    void updatePreviewLayout() {
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        if (!client.right || !client.bottom) return;
+        const bool horizontal = client.right < scale(minimum_.cx);
+        const bool vertical = std::max<LONG>(0, client.bottom - statusBarHeight()) < scale(minimum_.cy);
+        previewPlan_ = computeLayout(client, horizontal, vertical, true);
+    }
+    void beginResize() {
+        sizing_ = true;
+        for (int comboId : {adapter, scope, range}) {
+            if (HWND combo = control(comboId); combo && SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0))
+                SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+        }
+        openPreviewThemes();
+        for (int id = 0; id <= lastControl; ++id) {
+            HWND child = handles_[id];
+            if (!child) continue;
+            HRGN empty = CreateRectRgn(0, 0, 0, 0);
+            if (empty && SetWindowRgn(child, empty, FALSE)) masked_[id] = true;
+            else if (empty) DeleteObject(empty);
+        }
+        lastPreviewPaint_.QuadPart = 0;
+        updatePreviewLayout();
+        previewDirty_ = true;
+    }
+    void endResize() {
+        if (!sizing_) return;
+        sizing_ = false;
+        closePreviewThemes();
+        releasePreviewSurface();
+        arrange();
+        resizeColumns();
+        for (int id = 0; id <= lastControl; ++id) {
+            if (!masked_[id]) continue;
+            masked_[id] = false;
+            if (handles_[id]) SetWindowRgn(handles_[id], nullptr, FALSE);
+        }
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+    void drawSectionGeometry(HDC dc, const RECT (&frames)[2], int middleX, const RECT& title0, const RECT& title1) const {
+        if (highContrast()) {
+            SetDCBrushColor(dc, GetSysColor(COLOR_3DSHADOW));
+            auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+            for (int i = 0; i < 2; ++i) {
+                const RECT& caption = i ? title1 : title0;
+                if (IsRectEmpty(&caption)) continue;
+                const int saved = SaveDC(dc);
+                ExcludeClipRect(dc, caption.left - scale(4), caption.top, caption.right, caption.bottom);
+                FrameRect(dc, &frames[i], brush);
+                RestoreDC(dc, saved);
+            }
+            const auto& lower = frames[1];
+            RECT vertical{middleX, lower.top + scale(9), middleX + 1, lower.bottom - scale(4)};
+            FillRect(dc, &vertical, brush);
+            return;
+        }
+        HGDIOBJ oldPen = SelectObject(dc, borderPen_);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        const int radius = scale(6);
+        for (int i = 0; i < 2; ++i) {
+            const RECT& caption = i ? title1 : title0;
+            if (IsRectEmpty(&caption)) continue;
+            const int saved = SaveDC(dc);
+            ExcludeClipRect(dc, caption.left - scale(5), caption.top, caption.right + scale(2), caption.bottom);
+            RoundRect(dc, frames[i].left, frames[i].top, frames[i].right, frames[i].bottom, radius, radius);
+            RestoreDC(dc, saved);
+        }
+        const auto& lower = frames[1];
+        SelectObject(dc, dividerPen_);
+        MoveToEx(dc, middleX, lower.top + scale(10), nullptr);
+        LineTo(dc, middleX, lower.bottom - scale(10));
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+    }
+    void drawPreviewLabel(HDC dc, int id, const RECT& rect) const {
+        const bool isTitle = id == searchTitle || id == configTitle;
+        const HGDIOBJ oldFont = isTitle ? SelectObject(dc, sectionFont_) : nullptr;
+        COLORREF color = GetSysColor(COLOR_WINDOWTEXT);
+        if (!highContrast()) {
+            if (isTitle) color = RGB(24, 56, 102);
+            else if (id == progressText) color = RGB(90, 98, 110);
+        }
+        SetTextColor(dc, color);
+        wchar_t value[256]{};
+        const int length = readBuffer(control(id), value, static_cast<int>(std::size(value)));
+        UINT format = DT_SINGLELINE | DT_NOPREFIX;
+        if (id == progressText) format |= DT_RIGHT | DT_VCENTER;
+        else if (isTitle) format |= DT_LEFT | DT_TOP;
+        else format |= DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
+        RECT box = rect;
+        DrawTextW(dc, value, length, &box, format);
+        if (oldFont) SelectObject(dc, oldFont);
+    }
+    void drawPreviewCombo(HDC dc, int id, const RECT& rect, HWND focusedHwnd) const {
+        RECT box = rect;
+        box.bottom = box.top + closedComboHeight(id);
+        const HWND combo = control(id);
+        const bool enabled = IsWindowEnabled(combo) != FALSE;
+        RECT arrow = box;
+        arrow.left = std::max(arrow.left, arrow.right - metrics_.verticalBar);
+        if (comboTheme_ &&
+            SUCCEEDED(DrawThemeBackground(comboTheme_, dc, CP_READONLY, enabled ? CBRO_NORMAL : CBRO_DISABLED, &box, nullptr))) {
+            DrawThemeBackground(comboTheme_, dc, CP_DROPDOWNBUTTONRIGHT, enabled ? CBXSR_NORMAL : CBXSR_DISABLED, &arrow, nullptr);
+        } else {
+            FillRect(dc, &box, GetSysColorBrush(enabled ? COLOR_WINDOW : COLOR_BTNFACE));
+            FrameRect(dc, &box, GetSysColorBrush(COLOR_3DSHADOW));
+            InflateRect(&arrow, -1, -1);
+            DrawFrameControl(dc, &arrow, DFC_SCROLL, DFCS_SCROLLCOMBOBOX | (enabled ? 0 : DFCS_INACTIVE));
+        }
+        RECT textRect{box.left + scale(5), box.top + 1, arrow.left - scale(3), box.bottom - 1};
+        wchar_t value[256]{};
+        const int length = readBuffer(combo, value, static_cast<int>(std::size(value)));
+        SetTextColor(dc, GetSysColor(enabled ? COLOR_WINDOWTEXT : COLOR_GRAYTEXT));
+        DrawTextW(dc, value, length, &textRect,
+                  DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (enabled && focusedHwnd == combo) DrawFocusRect(dc, &textRect);
+    }
+    void drawPreviewEdit(HDC dc, int id, const RECT& rect, HWND focusedHwnd) const {
+        const HWND editHwnd = control(id);
+        const bool enabled = IsWindowEnabled(editHwnd) != FALSE;
+        const bool readOnly = id >= firstDetail && id < firstDetail + 5;
+        const bool focused = enabled && focusedHwnd == editHwnd;
+        const bool isDirty = !highContrast() && enabled && dirty_.contains(id);
+
+        RECT box = rect;
+        RECT inner = box;
+        const int border = std::max(1, scale(1));
+        InflateRect(&inner, -border, -border);
+        HBRUSH fill = GetSysColorBrush(enabled ? COLOR_WINDOW : COLOR_BTNFACE);
+        if (highContrast()) fill = GetSysColorBrush(enabled && !readOnly ? COLOR_WINDOW : COLOR_BTNFACE);
+        else if (readOnly) fill = infoBrush_;
+        else if (isDirty) fill = dirtyBrush_;
+
+        if (highContrast()) {
+            DrawEdge(dc, &box, EDGE_SUNKEN, BF_RECT);
+            FillRect(dc, &inner, fill);
+        } else {
+            FillRect(dc, &box, fill);
+            auto borderBrush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+            const COLORREF borderColor = focused ? RGB(0, 120, 215) :
+                (enabled || readOnly) ? RGB(171, 173, 179) : RGB(217, 217, 217);
+            const COLORREF oldBrushColor = SetDCBrushColor(dc, borderColor);
+            FrameRect(dc, &box, borderBrush);
+            SetDCBrushColor(dc, oldBrushColor);
+        }
+
+        wchar_t value[256]{};
+        const int length = readBuffer(editHwnd, value, static_cast<int>(std::size(value)));
+        if (length > 0) {
+            RECT textRect = inner;
+            textRect.left += scale(4);
+            textRect.right -= scale(3);
+            COLORREF textColor = GetSysColor(enabled ? COLOR_WINDOWTEXT : COLOR_GRAYTEXT);
+            if (!highContrast() && readOnly) textColor = RGB(52, 62, 74);
+            SetTextColor(dc, textColor);
+            DrawTextW(dc, value, length, &textRect,
+                      DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+    }
+    void drawPreviewButton(HDC dc, int id, const RECT& rect, HWND focusedHwnd) const {
+        const HWND btn = control(id);
+        const bool enabled = IsWindowEnabled(btn) != FALSE;
+        const bool focused = enabled && focusedHwnd == btn;
+        RECT box = rect;
+        if (highContrast()) {
+            DrawFrameControl(dc, &box, DFC_BUTTON, DFCS_BUTTONPUSH | (enabled ? 0 : DFCS_INACTIVE));
+        } else {
+            auto dcBrush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+            const COLORREF fillColor = enabled ? RGB(225, 225, 225) : RGB(240, 240, 240);
+            const COLORREF borderColor = focused ? RGB(0, 120, 215) :
+                enabled ? RGB(171, 173, 179) : RGB(217, 217, 217);
+            const COLORREF oldBrushColor = SetDCBrushColor(dc, fillColor);
+            FillRect(dc, &box, dcBrush);
+            SetDCBrushColor(dc, borderColor);
+            FrameRect(dc, &box, dcBrush);
+            SetDCBrushColor(dc, oldBrushColor);
+        }
+        wchar_t value[128]{};
+        const int length = readBuffer(btn, value, static_cast<int>(std::size(value)));
+        SetTextColor(dc, GetSysColor(enabled ? COLOR_BTNTEXT : COLOR_GRAYTEXT));
+        RECT textRect = box;
+        InflateRect(&textRect, -scale(4), -1);
+        DrawTextW(dc, value, length, &textRect,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (id == networkApply && cueVisible_) {
+            auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+            const COLORREF color = highContrast() ? GetSysColor(COLOR_BTNTEXT) :
+                                   cueBright_ ? RGB(176, 76, 0) : RGB(215, 134, 36);
+            const auto old = SetDCBrushColor(dc, color);
+            RECT edgeRect = box;
+            for (int i = 0; i < scale(2); ++i) {
+                FrameRect(dc, &edgeRect, brush);
+                InflateRect(&edgeRect, -1, -1);
+            }
+            SetDCBrushColor(dc, old);
+        }
+        if (focused) {
+            RECT focusRect = box;
+            InflateRect(&focusRect, -scale(3), -scale(3));
+            DrawFocusRect(dc, &focusRect);
+        }
+    }
+    void drawPreviewProgress(HDC dc, const RECT& rect) const {
+        RECT box = rect;
+        const bool active = scanning_;
+        if (active && progressTheme_) {
+            DrawThemeBackground(progressTheme_, dc, PP_BAR, 0, &box, nullptr);
+        } else {
+            FillRect(dc, &box, GetSysColorBrush(COLOR_WINDOW));
+            FrameRect(dc, &box, GetSysColorBrush(COLOR_3DSHADOW));
+        }
+        const unsigned total = progress_.total ? progress_.total : 508;
+        const unsigned checked = std::min(progress_.checked, total);
+        if (checked > 0 && box.right > box.left + 2 && box.bottom > box.top + 2) {
+            RECT fill = box;
+            InflateRect(&fill, -1, -1);
+            fill.right = fill.left + MulDiv(fill.right - fill.left, static_cast<int>(checked), static_cast<int>(total));
+            if (fill.right > fill.left) {
+                if (active && progressTheme_) {
+                    DrawThemeBackground(progressTheme_, dc, PP_CHUNK, 0, &fill, nullptr);
+                } else {
+                    auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+                    const auto old = SetDCBrushColor(dc, GetSysColor(COLOR_GRAYTEXT));
+                    FillRect(dc, &fill, brush);
+                    SetDCBrushColor(dc, old);
+                }
+            }
+        }
+    }
+    void drawPreviewList(HDC dc, const RECT& rect) const {
+        RECT box = rect;
+        RECT inner = box;
+        const int edgeSize = std::max(1, scale(1));
+        InflateRect(&inner, -edgeSize, -edgeSize);
+        if (highContrast()) {
+            DrawEdge(dc, &box, EDGE_SUNKEN, BF_RECT);
+            FillRect(dc, &inner, GetSysColorBrush(COLOR_WINDOW));
+        } else {
+            FillRect(dc, &box, GetSysColorBrush(COLOR_WINDOW));
+            auto borderBrush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+            const COLORREF oldBorder = SetDCBrushColor(dc, RGB(171, 173, 179));
+            FrameRect(dc, &box, borderBrush);
+            SetDCBrushColor(dc, oldBorder);
+        }
+        if (inner.right <= inner.left || inner.bottom <= inner.top) return;
+
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
+
+        const HWND list = control(results);
+        const int count = ListView_GetItemCount(list);
+        const int headerH = std::max(scale(20), metrics_.headerHeight);
+        const int rowH = std::max(scale(18), metrics_.rowHeight);
+        const int bodyH = std::max(0L, inner.bottom - (inner.top + headerH));
+        const bool hasVScroll = count * rowH > bodyH;
+        const int contentW = std::max(0L, inner.right - inner.left - (hasVScroll ? metrics_.verticalBar : 0));
+
+        const wchar_t* headers[] = {L"设备地址 / Endpoint", L"MAC", L"网卡 / Adapter", L"设备 ID / Device ID"};
+        constexpr int edges[]{0, 24, 48, 77, 100};
+        const HGDIOBJ oldFont = SelectObject(dc, font_);
+        const int oldMode = SetBkMode(dc, TRANSPARENT);
+        int colLeft[4]{}, colRight[4]{};
+        for (int i = 0; i < 4; ++i) {
+            colLeft[i] = inner.left + MulDiv(std::max(0, contentW - 1), edges[i], 100);
+            colRight[i] = inner.left + MulDiv(std::max(0, contentW - 1), edges[i + 1], 100);
+            RECT hdr{colLeft[i], inner.top, colRight[i], inner.top + headerH};
+            if (headerTheme_) {
+                DrawThemeBackground(headerTheme_, dc, HP_HEADERITEM, HIS_NORMAL, &hdr, nullptr);
+            } else {
+                FillRect(dc, &hdr, GetSysColorBrush(COLOR_BTNFACE));
+                RECT div{hdr.right - 1, hdr.top + 2, hdr.right, hdr.bottom - 2};
+                FillRect(dc, &div, GetSysColorBrush(COLOR_3DSHADOW));
+            }
+            RECT hdrText = hdr;
+            hdrText.left += scale(6);
+            hdrText.right -= scale(4);
+            const auto caption = tr(headers[i]);
+            const COLORREF oldColor = SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            DrawTextW(dc, caption.c_str(), static_cast<int>(caption.size()), &hdrText,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SetTextColor(dc, oldColor);
+        }
+        if (hasVScroll) {
+            RECT hdrTail{inner.left + contentW, inner.top, inner.right, inner.top + headerH};
+            FillRect(dc, &hdrTail, GetSysColorBrush(COLOR_BTNFACE));
+        }
+
+        RECT body{inner.left, inner.top + headerH, inner.left + contentW, inner.bottom};
+        if (count == 0) {
+            if (body.bottom > body.top + scale(8)) {
+                const COLORREF oldColor = SetTextColor(dc, highContrast() ? GetSysColor(COLOR_GRAYTEXT) : RGB(120, 128, 138));
+                RECT hintRect = body;
+                InflateRect(&hintRect, -scale(16), -scale(8));
+                DrawTextW(dc, emptyHint_.c_str(), static_cast<int>(emptyHint_.size()), &hintRect,
+                          DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SetTextColor(dc, oldColor);
+            }
+        } else {
+            const int top = std::max(0, ListView_GetTopIndex(list));
+            const int selected = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+            auto zebraBrush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+            int y = body.top;
+            const bool directHits = hits_.size() == static_cast<std::size_t>(count);
+            for (int row = top; row < count && y < body.bottom; ++row, y += rowH) {
+                RECT rowRect{body.left, y, body.right, std::min<LONG>(body.bottom, y + rowH)};
+                const bool isSel = row == selected;
+                if (isSel) {
+                    FillRect(dc, &rowRect, GetSysColorBrush(COLOR_HIGHLIGHT));
+                } else if (!highContrast() && (row & 1)) {
+                    const auto old = SetDCBrushColor(dc, RGB(247, 249, 252));
+                    FillRect(dc, &rowRect, zebraBrush);
+                    SetDCBrushColor(dc, old);
+                }
+                const COLORREF oldColor = SetTextColor(dc, GetSysColor(isSel ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
+                if (directHits) {
+                    const Hit& hit = hits_[row];
+                    const std::wstring cols[4]{
+                        formatEndpoint(hit.target.endpoint),
+                        formatHex(hit.info.network.mac),
+                        hit.target.adapter.name,
+                        formatHex(hit.info.id),
+                    };
+                    for (int col = 0; col < 4; ++col) {
+                        if (cols[col].empty()) continue;
+                        RECT cellRect{colLeft[col] + scale(6), y, colRight[col] - scale(4), y + rowH};
+                        DrawTextW(dc, cols[col].c_str(), static_cast<int>(cols[col].size()), &cellRect,
+                                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    }
+                } else {
+                    for (int col = 0; col < 4; ++col) {
+                        wchar_t cell[256]{};
+                        ListView_GetItemText(list, row, col, cell, static_cast<int>(std::size(cell)));
+                        if (!cell[0]) continue;
+                        RECT cellRect{colLeft[col] + scale(6), y, colRight[col] - scale(4), y + rowH};
+                        DrawTextW(dc, cell, -1, &cellRect,
+                                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    }
+                }
+                SetTextColor(dc, oldColor);
+            }
+        }
+        if (hasVScroll && body.bottom > body.top) {
+            RECT track{inner.left + contentW, body.top, inner.right, body.bottom};
+            FillRect(dc, &track, GetSysColorBrush(COLOR_SCROLLBAR));
+            const int trackH = track.bottom - track.top;
+            const int thumbH = std::max(scale(18), MulDiv(trackH, bodyH, std::max(1, count * rowH)));
+            const int top = std::max(0, ListView_GetTopIndex(list));
+            const int maxTop = std::max(1, count - std::max(1, bodyH / rowH));
+            const int thumbY = track.top + MulDiv(std::max(0, trackH - thumbH), std::min(top, maxTop), maxTop);
+            RECT thumb{track.left + scale(2), thumbY, track.right - scale(2), std::min<LONG>(track.bottom, thumbY + thumbH)};
+            FillRect(dc, &thumb, GetSysColorBrush(COLOR_3DSHADOW));
+        }
+
+        SetBkMode(dc, oldMode);
+        SelectObject(dc, oldFont);
+        RestoreDC(dc, saved);
+    }
+    void drawPreviewStatusBar(HDC dc, const LayoutPlan& plan) const {
+        const RECT& bar = plan.statusRect;
+        if (IsRectEmpty(&bar)) return;
+        FillRect(dc, &bar, GetSysColorBrush(COLOR_BTNFACE));
+        RECT topBorder{bar.left, bar.top, bar.right, bar.top + 1};
+        if (highContrast()) {
+            FillRect(dc, &topBorder, GetSysColorBrush(COLOR_3DSHADOW));
+        } else {
+            auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+            const auto old = SetDCBrushColor(dc, RGB(215, 219, 224));
+            FillRect(dc, &topBorder, brush);
+            SetDCBrushColor(dc, old);
+        }
+
+        const HGDIOBJ oldFont = SelectObject(dc, font_);
+        const int oldMode = SetBkMode(dc, TRANSPARENT);
+        const COLORREF oldColor = SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+        for (unsigned i = 0; i < 4; ++i) {
+            const int left = plan.footerParts[i];
+            const int right = plan.footerParts[i + 1] < 0 ? bar.right : plan.footerParts[i + 1];
+            if (right <= left) continue;
+            if (i > 0) {
+                RECT sep{left, bar.top + scale(3), left + 1, bar.bottom - scale(3)};
+                FillRect(dc, &sep, GetSysColorBrush(COLOR_3DSHADOW));
+            }
+            if (!statusParts_[i].empty()) {
+                RECT pane{left + scale(4), bar.top + 1, right - scale(4), bar.bottom};
+                DrawTextW(dc, statusParts_[i].c_str(), static_cast<int>(statusParts_[i].size()), &pane,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+        }
+        if (!IsZoomed(hwnd_)) {
+            const int gripSize = std::min<int>(bar.bottom - bar.top, scale(16));
+            RECT grip{bar.right - gripSize, bar.bottom - gripSize, bar.right, bar.bottom};
+            if (statusTheme_) DrawThemeBackground(statusTheme_, dc, SP_GRIPPER, 0, &grip, nullptr);
+            else DrawFrameControl(dc, &grip, DFC_SCROLL, DFCS_SCROLLSIZEGRIP);
+        }
+        SetTextColor(dc, oldColor);
+        SetBkMode(dc, oldMode);
+        SelectObject(dc, oldFont);
+    }
+    void renderPreview(HDC dc, int cw, int ch) const {
+        RECT full{0, 0, cw, ch};
+        FillRect(dc, &full, GetSysColorBrush(COLOR_BTNFACE));
+        const LayoutPlan& plan = previewPlan_;
+        const HWND focusedHwnd = GetFocus();
+        const HGDIOBJ oldFont = SelectObject(dc, font_);
+        const int oldMode = SetBkMode(dc, TRANSPARENT);
+        const COLORREF oldColor = SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, plan.viewport.left, plan.viewport.top, plan.viewport.right, plan.viewport.bottom);
+
+        const RECT emptyTitle{};
+        const RECT& title0 = plan.rects[searchTitle] ? *plan.rects[searchTitle] : emptyTitle;
+        const RECT& title1 = plan.rects[configTitle] ? *plan.rects[configTitle] : emptyTitle;
+        drawSectionGeometry(dc, plan.frames, plan.middleX, title0, title1);
+
+        constexpr int labelIds[]{
+            searchTitle, configTitle, adapterLabel, scopeLabel, searchPortLabel, progressText,
+            hostLabel, portLabel, rangeLabel, rateLabel
         };
-        const int newMiddle = scale(mid) - scroll_.x;
+        for (int id : labelIds)
+            if (plan.rects[id]) drawPreviewLabel(dc, id, *plan.rects[id]);
+        if (plan.custom && plan.rects[cidrLabel]) drawPreviewLabel(dc, cidrLabel, *plan.rects[cidrLabel]);
+        for (int i = 0; i < 5; ++i) {
+            if (plan.rects[firstDetailLabel + i]) drawPreviewLabel(dc, firstDetailLabel + i, *plan.rects[firstDetailLabel + i]);
+            if (plan.rects[firstNetworkLabel + i]) drawPreviewLabel(dc, firstNetworkLabel + i, *plan.rects[firstNetworkLabel + i]);
+        }
+
+        for (int id : {adapter, scope, range})
+            if (plan.rects[id]) drawPreviewCombo(dc, id, *plan.rects[id], focusedHwnd);
+
+        if (plan.custom && plan.rects[subnet]) drawPreviewEdit(dc, subnet, *plan.rects[subnet], focusedHwnd);
+        for (int id : {searchPort, host, port, rate})
+            if (plan.rects[id]) drawPreviewEdit(dc, id, *plan.rects[id], focusedHwnd);
+        for (int i = 0; i < 5; ++i) {
+            if (plan.rects[firstDetail + i]) drawPreviewEdit(dc, firstDetail + i, *plan.rects[firstDetail + i], focusedHwnd);
+            if (plan.rects[newIp + i]) drawPreviewEdit(dc, newIp + i, *plan.rects[newIp + i], focusedHwnd);
+        }
+
+        for (int id : {search, connect, restart, restore, networkApply, rangeApply, rateApply})
+            if (plan.rects[id]) drawPreviewButton(dc, id, *plan.rects[id], focusedHwnd);
+
+        const int activeBar = scanning_ ? progressBar : progressStill;
+        if (plan.rects[activeBar]) drawPreviewProgress(dc, *plan.rects[activeBar]);
+        if (plan.rects[results]) drawPreviewList(dc, *plan.rects[results]);
+
+        RestoreDC(dc, saved);
+        drawPreviewStatusBar(dc, plan);
+        SetTextColor(dc, oldColor);
+        SetBkMode(dc, oldMode);
+        SelectObject(dc, oldFont);
+    }
+    void paintPreview(HDC targetDC) {
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        const int cw = client.right, ch = client.bottom;
+        if (cw <= 0 || ch <= 0) return;
+        if (ensurePreviewSurface(targetDC, cw, ch) && previewDirty_) {
+            renderPreview(previewDC_, cw, ch);
+            previewDirty_ = false;
+        }
+        if (previewDC_ && previewBmp_)
+            BitBlt(targetDC, 0, 0, cw, ch, previewDC_, 0, 0, SRCCOPY);
+        QueryPerformanceCounter(&lastPreviewPaint_);
+    }
+    void arrange() {
+        if (arranging_ || !font_ || !control(rateApply) || IsIconic(hwnd_)) return;
+        if (sizing_) {
+            updatePreviewLayout();
+            markPreviewDirty();
+            return;
+        }
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        if (!client.right || !client.bottom) return;
+        arranging_ = true;
+        updateMinimum();
+
+        const DWORD oldStyle = GetWindowLongW(hwnd_, GWL_STYLE);
+        const bool oldHorizontal = (oldStyle & WS_HSCROLL) != 0, oldVertical = (oldStyle & WS_VSCROLL) != 0;
+        const int availableWidth = client.right + (oldVertical ? metrics_.verticalBar : 0);
+        const int availableHeight = client.bottom - statusBarHeight() + (oldHorizontal ? metrics_.horizontalBar : 0);
+        bool horizontal = false, vertical = false;
+        for (int pass = 0; pass < 3; ++pass) {
+            horizontal = availableWidth - (vertical ? metrics_.verticalBar : 0) < scale(minimum_.cx);
+            vertical = availableHeight - (horizontal ? metrics_.horizontalBar : 0) < scale(minimum_.cy);
+        }
+        if (horizontal != oldHorizontal || vertical != oldVertical) {
+            // Submit both axes as one frame change. The nested WM_SIZE is covered by this layout.
+            const LONG bars = (horizontal ? WS_HSCROLL : 0) | (vertical ? WS_VSCROLL : 0);
+            SetWindowLongW(hwnd_, GWL_STYLE, (oldStyle & ~(WS_HSCROLL | WS_VSCROLL)) | bars);
+            SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_DEFERERASE);
+        }
+        GetClientRect(hwnd_, &client);
+        if (footerClient_.cx != client.right || footerClient_.cy != client.bottom) {
+            SendDlgItemMessageW(hwnd_, statusBar, WM_SIZE, 0, 0);
+            footerClient_ = {client.right, client.bottom};
+        }
+        const LayoutPlan plan = computeLayout(client, horizontal, vertical, false);
+        if (plan.footerParts != footerParts_) {
+            SendDlgItemMessageW(hwnd_, statusBar, SB_SETPARTS, plan.footerParts.size(), reinterpret_cast<LPARAM>(plan.footerParts.data()));
+            if (footerParts_.back() != -1)
+                SendDlgItemMessageW(hwnd_, statusBar, SB_SETTEXTW, SBT_NOBORDERS, reinterpret_cast<LPARAM>(L""));
+            footerParts_ = plan.footerParts;
+        }
+        auto updateScroll = [&](int bar, bool visible, int content, int page, LONG& position) {
+            position = std::clamp<LONG>(position, 0, std::max(0, content - page));
+            auto& previous = scrollbar_[bar];
+            if (!visible) {
+                previous = {};
+                position = 0;
+                return;
+            }
+            const std::array<int,3> shape{content, page, position};
+            if (shape == previous) return;
+            SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS, 0, content - 1,
+                            static_cast<UINT>(page), position, 0};
+            SetScrollInfo(hwnd_, bar, &info, TRUE);
+            previous = shape;
+        };
+        updateScroll(SB_HORZ, horizontal, plan.contentWidthPx, plan.viewport.right, scroll_.x);
+        updateScroll(SB_VERT, vertical, plan.contentHeightPx, plan.viewport.bottom, scroll_.y);
+
+        const LayoutPlan positioned = (scroll_.x != 0 || scroll_.y != 0)
+            ? computeLayout(client, horizontal, vertical, true) : plan;
+        const bool custom = positioned.custom;
+        const bool customChanged = custom != customVisible_;
+        if (customChanged && !custom) {
+            for (int id : {cidrLabel, subnet}) {
+                ShowWindow(control(id), SW_HIDE);
+                if (placements_[id]) InvalidateRect(hwnd_, &*placements_[id], TRUE);
+            }
+        }
+        struct Move { int id; std::optional<RECT> old; };
+        std::array<Move, lastControl + 1> moves{};
+        unsigned moveCount = 0;
+        for (int id = 0; id <= lastControl; ++id) {
+            if (!positioned.rects[id]) continue;
+            const RECT& rect = *positioned.rects[id];
+            auto& previous = placements_[id];
+            if (previous && EqualRect(&*previous, &rect)) continue;
+            moves[moveCount++] = {id, previous};
+            previous = rect;
+        }
+
         const auto invalidateLine = [&](LONG left, LONG top, LONG right, LONG bottom) {
             const RECT strip{left, top, right, bottom};
             InvalidateRect(hwnd_, &strip, TRUE);
@@ -890,26 +1391,24 @@ private:
             invalidateLine(rect.left, rect.top, rect.left + edgeWidth, rect.bottom);
             invalidateLine(rect.right - edgeWidth, rect.top, rect.right, rect.bottom);
         };
-        bool moveDivider = middleX_ != newMiddle;
+        bool moveDivider = middleX_ != positioned.middleX;
         for (unsigned i = 0; i < std::size(frames_); ++i) {
-            RECT translated = newFrames[i];
-            OffsetRect(&translated, -scroll_.x, -scroll_.y);
-            if (!EqualRect(&translated, &frames_[i])) {
+            if (!EqualRect(&positioned.frames[i], &frames_[i])) {
                 if (i == 1) {
                     if (!IsRectEmpty(&frames_[1]))
                         invalidateLine(middleX_, frames_[1].top, middleX_ + 1, frames_[1].bottom);
                     moveDivider = true;
                 }
                 invalidateOutline(frames_[i]);
-                invalidateOutline(translated);
-                frames_[i] = translated;
-            } else if (i == 1 && middleX_ != newMiddle) {
+                invalidateOutline(positioned.frames[i]);
+                frames_[i] = positioned.frames[i];
+            } else if (i == 1 && middleX_ != positioned.middleX) {
                 invalidateLine(middleX_, frames_[1].top, middleX_ + 1, frames_[1].bottom);
             }
         }
         if (moveDivider && !IsRectEmpty(&frames_[1]))
-            invalidateLine(newMiddle, frames_[1].top, newMiddle + 1, frames_[1].bottom);
-        middleX_ = newMiddle;
+            invalidateLine(positioned.middleX, frames_[1].top, positioned.middleX + 1, frames_[1].bottom);
+        middleX_ = positioned.middleX;
 
         if (moveCount) {
             auto batch = BeginDeferWindowPos(moveCount);
@@ -943,50 +1442,14 @@ private:
             }
         }
         arranging_ = false;
-        // Finish the current frame after the native size message unwinds. Share the
-        // pending column message so geometry and painting use the same list width.
-        if (sizing_) requestColumnFit();
     }
     void paintSections(HDC dc) const {
-        if (highContrast()) {
-            SetDCBrushColor(dc, GetSysColor(COLOR_3DSHADOW));
-            auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-            for (int i = 0; i < 2; ++i) {
-                RECT caption{};
-                if (!GetWindowRect(control(i ? configTitle : searchTitle), &caption)) continue;
-                MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&caption), 2);
-                const int saved = SaveDC(dc);
-                ExcludeClipRect(dc, caption.left - scale(4), caption.top, caption.right, caption.bottom);
-                FrameRect(dc, &frames_[i], brush);
-                RestoreDC(dc, saved);
-            }
-            const auto& lower = frames_[1];
-            RECT vertical{middleX_, lower.top + scale(9), middleX_ + 1, lower.bottom - scale(4)};
-            FillRect(dc, &vertical, brush);
-            return;
-        }
-        HPEN borderPen = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_3DSHADOW));
-        HPEN dividerPen = CreatePen(PS_SOLID, 1, RGB(218, 222, 228));
-        HGDIOBJ oldPen = SelectObject(dc, borderPen);
-        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        const int radius = scale(6);
-        for (int i = 0; i < 2; ++i) {
-            RECT caption{};
-            if (!GetWindowRect(control(i ? configTitle : searchTitle), &caption)) continue;
-            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&caption), 2);
-            const int saved = SaveDC(dc);
-            ExcludeClipRect(dc, caption.left - scale(5), caption.top, caption.right + scale(2), caption.bottom);
-            RoundRect(dc, frames_[i].left, frames_[i].top, frames_[i].right, frames_[i].bottom, radius, radius);
-            RestoreDC(dc, saved);
-        }
-        const auto& lower = frames_[1];
-        SelectObject(dc, dividerPen);
-        MoveToEx(dc, middleX_, lower.top + scale(10), nullptr);
-        LineTo(dc, middleX_, lower.bottom - scale(10));
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-        DeleteObject(borderPen);
-        DeleteObject(dividerPen);
+        RECT title0{}, title1{};
+        if (GetWindowRect(control(searchTitle), &title0))
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&title0), 2);
+        if (GetWindowRect(control(configTitle), &title1))
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&title1), 2);
+        drawSectionGeometry(dc, frames_, middleX_, title0, title1);
     }
     void requestColumnFit() {
         if (!columnFitPending_) columnFitPending_ = PostMessageW(hwnd_, fitColumns, 0, 0) != FALSE;
@@ -1024,7 +1487,10 @@ private:
             if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0) && animate)
                 SetTimer(hwnd_, restartCueTimer, 800, nullptr);
         }
-        if (HWND button = control(networkApply)) InvalidateRect(button, nullptr, FALSE);
+        if (HWND button = control(networkApply)) {
+            if (sizing_) markPreviewDirty();
+            else InvalidateRect(button, nullptr, FALSE);
+        }
     }
     LRESULT drawRestartCue(NMCUSTOMDRAW& draw) const {
         if (!cueVisible_) return CDRF_DODEFAULT;
@@ -1064,6 +1530,7 @@ private:
         EnableWindow(control(networkApply), staged || (ready && networkDirty()));
         updateRestartCue();
         set(networkApply, tr(staged ? L"重启生效 / Restart to apply" : L"应用网络 / Apply network"));
+        markPreviewDirty();
     }
     void renderDeviceDetails() {
         auto value = [&](const Id& id) { return current_ ? formatHex(id, L' ') : std::wstring(L"—"); };
@@ -1081,6 +1548,7 @@ private:
             const auto length = static_cast<DWORD>(values[i].size());
             SendMessageW(field, EM_SETSEL, std::min(start, length), std::min(end, length));
         }
+        markPreviewDirty();
     }
     void renderInfo(const Info& info) {
         const auto& net = pending_ ? *pending_ : info.network;
@@ -1102,18 +1570,20 @@ private:
         if (!dirty_.contains(range))
             choose(range, (info.range == 1 || info.range == 2) ? info.range - 1 : -1);
         filling_ = false;
+        markPreviewDirty();
     }
     void renderHit(const Hit& result) {
         for (auto& hit : hits_) {
             if (hit.target.endpoint == result.target.endpoint && hit.target.adapter.key == result.target.adapter.key &&
                 hit.info.network.mac == result.info.network.mac) {
                 if (!hit.target.directed || result.target.directed) hit = result;
+                markPreviewDirty();
                 return;
             }
         }
         const int index = static_cast<int>(hits_.size());
         hits_.push_back(result);
-        requestColumnFit();
+        if (!sizing_) requestColumnFit();
         auto endpoint = formatEndpoint(result.target.endpoint);
         LVITEMW item{};
         item.mask = LVIF_TEXT;
@@ -1126,6 +1596,7 @@ private:
         ListView_SetItemText(control(results), index, 1, address.data());
         ListView_SetItemText(control(results), index, 2, name.data());
         ListView_SetItemText(control(results), index, 3, identityText.data());
+        markPreviewDirty();
     }
     void events() {
         const auto startingPhase = phase_;
@@ -1528,9 +1999,31 @@ private:
             return 0;
         case WM_SIZE:
             if (applyingDpiBounds_) return 0;
-            if (sizeLoop_ && !sizing_ && !arranging_ && wparam == SIZE_RESTORED) beginResize();
+            if (sizing_ && (wparam == SIZE_MAXIMIZED || wparam == SIZE_MINIMIZED)) {
+                endResize();
+                arrange();
+                return 0;
+            }
+            if (sizeLoop_ && !sizing_ && !arranging_ && wparam == SIZE_RESTORED) {
+                beginResize();
+            } else if (sizing_) {
+                updatePreviewLayout();
+                previewDirty_ = true;
+            }
+            if (sizing_) {
+                LARGE_INTEGER now{};
+                QueryPerformanceCounter(&now);
+                const bool due = lastPreviewPaint_.QuadPart == 0 || !qpcFreq_.QuadPart ||
+                    ((now.QuadPart - lastPreviewPaint_.QuadPart) * 1000LL / qpcFreq_.QuadPart) >= 15;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                if (due) UpdateWindow(hwnd_);
+                return 0;
+            }
             arrange();
             return 0;
+        case WM_ERASEBKGND:
+            if (sizing_) return 1;
+            break;
         case revealFocus: reveal(reinterpret_cast<HWND>(wparam)); return 0;
         case WM_HSCROLL: scrollBar(SB_HORZ, LOWORD(wparam)); return 0;
         case WM_VSCROLL: scrollBar(SB_VERT, LOWORD(wparam)); return 0;
@@ -1557,25 +2050,27 @@ private:
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(hwnd_, &paint);
-            paintSections(dc);
-            paintResizeCombos(dc);
+            if (sizing_) paintPreview(dc);
+            else paintSections(dc);
             EndPaint(hwnd_, &paint);
             return 0;
         }
         case WM_PRINTCLIENT:
+            if (sizing_) {
+                paintPreview(reinterpret_cast<HDC>(wparam));
+                return 0;
+            }
             DefWindowProcW(hwnd_, message, wparam, lparam);
             paintSections(reinterpret_cast<HDC>(wparam));
-            paintResizeCombos(reinterpret_cast<HDC>(wparam));
             return 0;
         case fitColumns:
-            resizeColumns();
-            if (sizing_)
-                RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+            if (!sizing_) resizeColumns();
             return 0;
         case WM_TIMER:
             if (wparam == restartCueTimer && cueVisible_) {
                 cueBright_ = !cueBright_;
-                InvalidateRect(control(networkApply), nullptr, FALSE);
+                if (sizing_) markPreviewDirty();
+                else InvalidateRect(control(networkApply), nullptr, FALSE);
             }
             return 0;
         case WM_SETTINGCHANGE:
@@ -1592,16 +2087,21 @@ private:
             return DefWindowProcW(hwnd_, message, wparam, lparam);
         case WM_SYSCOLORCHANGE:
             refreshContrast();
-            if (sizing_) refreshResizeTheme();
+            if (sizing_) openPreviewThemes();
             updateRestartCue(true);
             menuColors();
             DeleteObject(dirtyBrush_);
             DeleteObject(infoBrush_);
+            DeleteObject(borderPen_);
+            DeleteObject(dividerPen_);
             dirtyBrush_ = CreateSolidBrush(RGB(255, 250, 232));
             infoBrush_ = CreateSolidBrush(RGB(246, 248, 250));
+            borderPen_ = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_3DSHADOW));
+            dividerPen_ = CreatePen(PS_SOLID, 1, RGB(218, 222, 228));
             SendMessageW(control(progressStill), PBM_SETBARCOLOR, 0, GetSysColor(COLOR_GRAYTEXT));
             DrawMenuBar(hwnd_);
-            RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            if (sizing_) markPreviewDirty();
+            else RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
             return 0;
         case WM_CTLCOLORSTATIC: {
             if (highContrast()) return DefWindowProcW(hwnd_, message, wparam, lparam);
@@ -1694,7 +2194,13 @@ private:
             DestroyWindow(hwnd_);
             return 0;
         }
-        case WM_DESTROY: KillTimer(hwnd_, restartCueTimer); session_.reset(); PostQuitMessage(0); return 0;
+        case WM_DESTROY:
+            KillTimer(hwnd_, restartCueTimer);
+            releasePreviewSurface();
+            closePreviewThemes();
+            session_.reset();
+            PostQuitMessage(0);
+            return 0;
         default: break;
         }
         return DefWindowProcW(hwnd_, message, wparam, lparam);
@@ -1705,11 +2211,13 @@ private:
     LinkPath linkPath_{};
     struct LayoutMetrics {
         int line{}, titleHeight{}, field{}, actionWidth{}, readWidth{}, labelWidth{}, listMinimum{};
-        int adapterHeight{}, filterHeight{}, rangeHeight{}, verticalBar{}, horizontalBar{}, footerInset{};
+        int adapterHeight{}, filterHeight{}, rangeHeight{}, headerHeight{}, rowHeight{};
+        int verticalBar{}, horizontalBar{}, footerInset{};
         std::array<std::array<int, 2>, 2> titles{};
     } metrics_;
     std::array<HWND, lastControl + 1> handles_{};
     std::array<std::optional<RECT>, lastControl + 1> placements_;
+    std::array<bool, lastControl + 1> masked_{};
     std::array<std::array<int, 3>, 2> scrollbar_{};
     SIZE footerClient_{};
     std::array<int, 5> footerParts_{};
@@ -1722,8 +2230,15 @@ private:
     SIZE minimum_{baseWidth, baseHeight};
     POINT scroll_{};
     int wheelX_{}, wheelY_{};
-    std::array<ComboPreview, 3> resizeCombos_{{{adapter, {}}, {scope, {}}, {range, {}}}};
-    HTHEME resizeTheme_{};
+    LayoutPlan previewPlan_{};
+    HDC previewDC_{};
+    HBITMAP previewBmp_{};
+    HGDIOBJ previewOldBmp_{};
+    SIZE previewCap_{};
+    bool previewDirty_{};
+    LARGE_INTEGER qpcFreq_{}, lastPreviewPaint_{};
+    HTHEME comboTheme_{}, headerTheme_{}, progressTheme_{}, statusTheme_{};
+    HPEN borderPen_{}, dividerPen_{};
     bool arranging_{}, sizeLoop_{}, sizing_{};
     bool elevated_{}, english_{}, scanning_{}, stopping_{}, filling_{}, statusError_{};
     NetworkService* service_{};
