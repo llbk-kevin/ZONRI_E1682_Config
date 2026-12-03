@@ -782,6 +782,13 @@ private:
         };
 
         const bool custom = selection(scope) == 2;
+        const bool customChanged = custom != customVisible_;
+        if (customChanged && !custom) {
+            for (int id : {cidrLabel, subnet}) {
+                ShowWindow(control(id), SW_HIDE);
+                if (placements_[id]) InvalidateRect(hwnd_, &*placements_[id], TRUE);
+            }
+        }
         constexpr int portWidth = 84, subnetWidth = 148;
         const int portX = right - portWidth, cidrX = portX - gap - subnetWidth;
         const int filtersWidth = (custom ? cidrX : portX) - gap - x;
@@ -795,11 +802,6 @@ private:
         if (custom) {
             place(cidrLabel, cidrX, filtersY, subnetWidth, line);
             placePixels(subnet, scale(cidrX), scale(controlsY), scale(cidrX + subnetWidth) - scale(cidrX), metrics_.filterHeight);
-        }
-        if (custom != customVisible_) {
-            ShowWindow(control(cidrLabel), custom ? SW_SHOWNOACTIVATE : SW_HIDE);
-            ShowWindow(control(subnet), custom ? SW_SHOWNOACTIVATE : SW_HIDE);
-            customVisible_ = custom;
         }
         place(searchPortLabel, portX, filtersY, portWidth, line);
         placePixels(searchPort, scale(portX), scale(controlsY), scale(right) - scale(portX), metrics_.filterHeight);
@@ -915,6 +917,16 @@ private:
             for (unsigned i = 0; i < moveCount; ++i) {
                 if (moves[i].old) InvalidateRect(hwnd_, &*moves[i].old, TRUE);
                 RedrawWindow(control(moves[i].id), nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+            }
+        }
+        if (customChanged) {
+            customVisible_ = custom;
+            if (custom) {
+                // The wider search range combo has finished moving out of the edit's area.
+                for (int id : {cidrLabel, subnet}) {
+                    ShowWindow(control(id), SW_SHOWNOACTIVATE);
+                    RedrawWindow(control(id), nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+                }
             }
         }
         arranging_ = false;

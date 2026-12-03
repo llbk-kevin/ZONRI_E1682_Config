@@ -90,7 +90,8 @@ void checkCentered(HWND owner, HWND dlg) {
 }
 const wchar_t* screenshots = _wgetenv(L"E1682_SCREENSHOTS");
 using Edges = std::array<DWORD, 18>;
-Edges saveWindow(HWND w, const std::wstring& name, bool checkFilters = false) {
+using SubnetEdges = std::array<DWORD, 12>;
+Edges saveWindow(HWND w, const std::wstring& name, bool checkFilters = false, SubnetEdges* subnetEdges = nullptr) {
     Edges edges{};
     if (!screenshots || !*screenshots) return edges;
     auto r=bounds(w);
@@ -132,6 +133,32 @@ Edges saveWindow(HWND w, const std::wstring& name, bool checkFilters = false) {
             }
         }
     }
+    if (subnetEdges) {
+        auto field = bounds(GetDlgItem(w,102));
+        OffsetRect(&field,-r.left,-r.top);
+        auto pixel = [&](int x, int y) { return static_cast<DWORD*>(pixels)[y*width+x]&0xffffff; };
+        unsigned slot = 0;
+        for (int side = 0; side < 4; ++side) {
+            for (int part : {1,2,3}) {
+                const int x = side < 2 ? (side == 0 ? field.left : field.right - 1)
+                                       : field.left + (field.right - field.left) * part / 4;
+                const int y = side >= 2 ? (side == 2 ? field.top : field.bottom - 1)
+                                       : field.top + (field.bottom - field.top) * part / 4;
+                const int dx = side == 0 ? 1 : side == 1 ? -1 : 0;
+                const int dy = side == 2 ? 1 : side == 3 ? -1 : 0;
+                check(x-dx>=0 && x-dx<width && y-dy>=0 && y-dy<height &&
+                      x+4*dx>=0 && x+4*dx<width && y+4*dy>=0 && y+4*dy<height, "capture contains full subnet field");
+                const auto background = pixel(x-dx,y-dy);
+                const auto inside = pixel(x+4*dx,y+4*dy);
+                DWORD edge = 0xffffffff;
+                for (int offset=0; offset<3; ++offset) {
+                    const auto color = pixel(x+offset*dx,y+offset*dy);
+                    if (color != background && color != inside) { edge = color; break; }
+                }
+                (*subnetEdges)[slot++] = edge;
+            }
+        }
+    }
     SelectObject(dc,old);
     DeleteObject(bitmap);
     DeleteDC(dc);
@@ -151,6 +178,68 @@ void checkUncovered(HWND w, const std::wstring& suffix) {
     DestroyWindow(cover);
     RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE);
     check(saveWindow(w,L"uncovered-"+suffix,true)==first,"filter top border changed after occlusion");
+}
+void checkSubnetBorder(HWND w, int dpi, bool english) {
+    auto scope = GetDlgItem(w,101);
+    auto field = GetDlgItem(w,102);
+    const auto suffix = std::to_wstring(dpi) + (english ? L"-en" : L"-zh");
+    const auto choice = [&](int index) {
+        SendMessageW(scope,CB_SETCURSEL,index,0);
+        SendMessageW(w,WM_COMMAND,MAKEWPARAM(101,CBN_SELCHANGE),reinterpret_cast<LPARAM>(scope));
+    };
+    const auto take = [&](const std::wstring& name) {
+        SubnetEdges samples{};
+        saveWindow(w,name+suffix,false,&samples);
+        check(std::ranges::none_of(samples,[](DWORD color) { return color == 0xffffffff; }),
+              "custom subnet field border is incomplete");
+        return samples;
+    };
+    choice(2);
+    check(IsWindowVisible(field) && (GetWindowLongW(field,GWL_EXSTYLE)&WS_EX_CLIENTEDGE), "visible native subnet edge");
+    const auto boundary = bounds(field);
+    POINT mouse{};
+    GetCursorPos(&mouse);
+    check(!PtInRect(&boundary,mouse),"pointer must remain outside custom subnet field");
+    const auto first = take(L"subnet-first-");
+    HWND cover = CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"",WS_POPUP,
+                                 boundary.left-2,boundary.top-2,boundary.right-boundary.left+4,
+                                 boundary.bottom-boundary.top+4,w,nullptr,GetModuleHandleW(nullptr),nullptr);
+    check(cover!=nullptr,"subnet cover");
+    ShowWindow(cover,SW_SHOWNOACTIVATE);
+    UpdateWindow(cover);
+    DestroyWindow(cover);
+    check(take(L"subnet-uncovered-")==first,"subnet border changed after occlusion");
+
+    // Keyboard focus may change the theme color. Leaving the field must restore all four edges.
+    const DWORD reader = GetCurrentThreadId(), ui = GetWindowThreadProcessId(w,nullptr);
+    check(AttachThreadInput(reader,ui,TRUE),"attach subnet focus test");
+    SetFocus(field);
+    const bool focused = GetFocus()==field;
+    SetFocus(scope);
+    const bool blurred = GetFocus()==scope;
+    AttachThreadInput(reader,ui,FALSE);
+    check(focused && blurred,"subnet field received and released keyboard focus");
+    take(L"subnet-unfocused-");
+    RECT original = bounds(w);
+    SetWindowPos(w,nullptr,original.left,original.top,original.right-original.left+MulDiv(29,dpi,96),
+                 original.bottom-original.top,SWP_NOACTIVATE|SWP_NOZORDER);
+    RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN);
+    std::this_thread::sleep_for(70ms);
+    take(L"subnet-resized-");
+    SetWindowPos(w,nullptr,original.left,original.top,MulDiv(750,dpi,96),
+                 MulDiv(550,dpi,96),SWP_NOACTIVATE|SWP_NOZORDER);
+    SendMessageW(w,WM_HSCROLL,SB_RIGHT,0);
+    RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN);
+    std::this_thread::sleep_for(70ms);
+    take(L"subnet-scrolled-");
+    SetWindowPos(w,nullptr,original.left,original.top,original.right-original.left,
+                 original.bottom-original.top,SWP_NOACTIVATE|SWP_NOZORDER);
+    SendMessageW(w,WM_HSCROLL,SB_LEFT,0);
+    choice(0);
+    check(!IsWindowVisible(field),"custom subnet was not hidden");
+    choice(2);
+    take(L"subnet-restored-");
+    choice(0);
 }
 void scaleDialog(HWND dialog, int dpi) {
     const auto initial=GetDpiForWindow(dialog);
@@ -560,7 +649,7 @@ void resizeSweep(HWND w, HWND list, int dpi) {
 }
 
 void checkDialogButtons(HWND dialog, int dpi, std::initializer_list<int> ids);
-void exercise(HWND w) {
+void exercise(HWND w, bool subnetVisualOnly) {
     check(text(w,109)==L"连接" && GetMenuItemCount(GetMenu(w))==3, "Chinese startup and native menu");
     check(GetMenuItemCount(GetSubMenu(GetMenu(w), 0)) == 2, "settings menu items");
     for (int id : {103, 108, 117})
@@ -595,7 +684,10 @@ void exercise(HWND w) {
             {
                 const auto suffix = std::to_wstring(dpi) + (language==500 ? L"-zh" : L"-en");
                 RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE);
-                if (screenshots) checkUncovered(w,suffix);
+                if (screenshots) {
+                    checkUncovered(w,suffix);
+                    checkSubnetBorder(w,dpi,language==501);
+                }
                 command(w,503);
                 HWND about{};
                 wait([&]{return (about=find(L"#32770",IDC_ABOUT_LINKS)) && !text(about,IDC_VERSION).empty();},"About DPI");
@@ -621,6 +713,7 @@ void exercise(HWND w) {
             }
         }
     }
+    if (subnetVisualOnly) return;
     copyDetails(w);
     viewportTests(w);
     check(!(GetWindowLongW(GetDlgItem(w,130),GWL_STYLE)&WS_VISIBLE) &&
@@ -796,7 +889,12 @@ void exerciseRestore(HWND owner, bool english, RestoreExit exit, int dpi = 0) {
 }
 
 }
-int main() {
+int main(int argc, char** argv) {
+    const bool subnetVisualOnly = argc == 2 && std::string_view(argv[1]) == "--subnet-visual";
+    if (subnetVisualOnly && (!screenshots || !*screenshots)) {
+        std::cerr << "Set E1682_SCREENSHOTS to record subnet border samples\n";
+        return 1;
+    }
     Winsock winsock;
     AboutActions actions;
     actions.check=[] {
@@ -813,7 +911,7 @@ int main() {
         HWND w{};
         try {
             wait([&]{return (w=find(L"E1682ConfigWindow",109))!=nullptr && text(w,109)==L"连接";},"window startup");
-            exercise(w);
+            exercise(w,subnetVisualOnly);
             passed=true;
         } catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; }
         if (auto dialog=find(L"#32770")) command(dialog,IDCANCEL);
@@ -821,6 +919,10 @@ int main() {
     });
     const auto result=runWindow(GetModuleHandleW(nullptr),screenshots ? SW_SHOWNOACTIVATE : SW_HIDE,false,nullptr,actions);
     tester.join();
+    if (passed && subnetVisualOnly) {
+        std::cout << "Custom subnet borders passed in six localized DPI layouts\n";
+        return result;
+    }
     if (passed) try {
         resources();
         HWND owner=CreateWindowExW(0,L"STATIC",L"",WS_OVERLAPPEDWINDOW,100,100,760,500,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
