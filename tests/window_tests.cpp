@@ -602,6 +602,13 @@ void resizeSweep(HWND w, HWND list, int dpi) {
     const auto region = CreateRectRgn(0, 0, 0, 0);
     check(region != nullptr, "could not inspect combo clipping");
     for (unsigned i = 0; i < std::size(combos); ++i) startingCombos[i] = bounds(GetDlgItem(w,combos[i]));
+    const auto columnsFit = [&] {
+        RECT client{};
+        GetClientRect(list, &client);
+        int total = 0;
+        for (int i = 0; i < 4; ++i) total += ListView_GetColumnWidth(list,i);
+        return total == std::max<LONG>(0, client.right - 1) && !(GetWindowLongW(list,GWL_STYLE) & WS_HSCROLL);
+    };
     SendMessageW(w, WM_ENTERSIZEMOVE, 0, 0);
     for (const auto size : {SIZE{700,540}, SIZE{850,590}, SIZE{960,720}, SIZE{810,560}, SIZE{640,450}, SIZE{970,730}}) {
         resize(size.cx, size.cy);
@@ -612,6 +619,7 @@ void resizeSweep(HWND w, HWND list, int dpi) {
             const auto footer = bounds(GetDlgItem(w,112));
             return footer.right == client.right && footer.bottom == client.bottom;
         }, "resize handling");
+        wait(columnsFit, "list columns did not fit during interactive resize");
         checkStatusBar(w, dpi);
         for (unsigned i = 0; i < std::size(combos); ++i) {
             const auto combo = GetDlgItem(w,combos[i]);
@@ -635,13 +643,7 @@ void resizeSweep(HWND w, HWND list, int dpi) {
                  SWP_NOACTIVATE | SWP_NOZORDER);
     SendMessageW(w, WM_HSCROLL, SB_LEFT, 0);
     SendMessageW(w, WM_VSCROLL, SB_TOP, 0);
-    wait([&] {
-        RECT client{};
-        GetClientRect(list, &client);
-        int total = 0;
-        for (int i = 0; i < 4; ++i) total += ListView_GetColumnWidth(list,i);
-        return total == std::max<LONG>(0, client.right - 1) && !(GetWindowLongW(list,GWL_STYLE) & WS_HSCROLL);
-    }, "final list columns after resize");
+    wait(columnsFit, "final list columns after resize");
     check(text(w,107)==L"192.168.0.022", "resize and maximize overwrote pending text");
     checkComboPopup(GetDlgItem(w,101), 3);
     checkComboPopup(GetDlgItem(w,125), 2);

@@ -640,6 +640,8 @@ private:
             preview.bounds.reset();
             SetWindowRgn(control(preview.id), nullptr, TRUE);
         }
+        if (scrollbar_[SB_HORZ][0] || scrollbar_[SB_VERT][0])
+            RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_NOCHILDREN);
     }
     void paintResizeCombos(HDC dc) const {
         if (!sizing_) return;
@@ -703,11 +705,12 @@ private:
             horizontal = availableWidth - (vertical ? metrics_.verticalBar : 0) < scale(minimum_.cx);
             vertical = availableHeight - (horizontal ? metrics_.horizontalBar : 0) < scale(minimum_.cy);
         }
-        if (horizontal != oldHorizontal && vertical != oldVertical && horizontal == vertical) {
-            ShowScrollBar(hwnd_, SB_BOTH, horizontal);
-        } else {
-            if (horizontal != oldHorizontal) ShowScrollBar(hwnd_, SB_HORZ, horizontal);
-            if (vertical != oldVertical) ShowScrollBar(hwnd_, SB_VERT, vertical);
+        if (horizontal != oldHorizontal || vertical != oldVertical) {
+            // Submit both axes as one frame change. The nested WM_SIZE is covered by this layout.
+            const LONG bars = (horizontal ? WS_HSCROLL : 0) | (vertical ? WS_VSCROLL : 0);
+            SetWindowLongW(hwnd_, GWL_STYLE, (oldStyle & ~(WS_HSCROLL | WS_VSCROLL)) | bars);
+            SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_DEFERERASE);
         }
         GetClientRect(hwnd_, &client);
         if (footerClient_.cx != client.right || footerClient_.cy != client.bottom) {
@@ -731,7 +734,6 @@ private:
         const int height = std::max<int>(minimum_.cy, client.bottom * 96 / static_cast<int>(dpi_));
         const int right = width - x, mid = width / 2;
         const int col = mid - inset - x, rx = right - col;
-        bool scrollRepaint = false;
         auto updateScroll = [&](int bar, bool visible, int content, int page, LONG& position) {
             position = std::clamp<LONG>(position, 0, std::max(0, content - page));
             auto& previous = scrollbar_[bar];
@@ -744,14 +746,12 @@ private:
             if (shape == previous) return;
             SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS, 0, content - 1,
                             static_cast<UINT>(page), position, 0};
-            const bool quiet = sizing_;
-            SetScrollInfo(hwnd_, bar, &info, !quiet);
-            scrollRepaint |= quiet;
+            // The size message already repaints the non-client frame during sizing.
+            SetScrollInfo(hwnd_, bar, &info, !sizing_);
             previous = shape;
         };
         updateScroll(SB_HORZ, horizontal, scale(width), client.right, scroll_.x);
         updateScroll(SB_VERT, vertical, scale(height), client.bottom, scroll_.y);
-        if (scrollRepaint) RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_NOCHILDREN);
         struct Move { int id; std::optional<RECT> old; };
         std::array<Move, lastControl + 1> moves{};
         unsigned moveCount = 0;
@@ -930,6 +930,9 @@ private:
             }
         }
         arranging_ = false;
+        // Finish the current frame after the native size message unwinds. Share the
+        // pending column message so geometry and painting use the same list width.
+        if (sizing_) requestColumnFit();
     }
     void paintSections(HDC dc) const {
         if (highContrast()) {
@@ -985,15 +988,9 @@ private:
         if (width == columnWidth_) return;
         columnWidth_ = width;
         constexpr int edges[]{0, 24, 48, 77, 100};
-        const bool batch = sizing_;
-        if (batch) SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         for (int i = 0; i < 4; ++i) {
             const int column = MulDiv(width, edges[i+1], 100) - MulDiv(width, edges[i], 100);
             if (ListView_GetColumnWidth(list, i) != column) ListView_SetColumnWidth(list, i, column);
-        }
-        if (batch) {
-            SendMessageW(list, WM_SETREDRAW, TRUE, 0);
-            RedrawWindow(list, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
         }
     }
     void menuColors() {
@@ -1548,7 +1545,11 @@ private:
             paintSections(reinterpret_cast<HDC>(wparam));
             paintResizeCombos(reinterpret_cast<HDC>(wparam));
             return 0;
-        case fitColumns: resizeColumns(); return 0;
+        case fitColumns:
+            resizeColumns();
+            if (sizing_)
+                RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+            return 0;
         case WM_TIMER:
             if (wparam == restartCueTimer && cueVisible_) {
                 cueBright_ = !cueBright_;
