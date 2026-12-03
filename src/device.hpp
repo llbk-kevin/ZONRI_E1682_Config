@@ -102,6 +102,10 @@ public:
     virtual void renew(unsigned handle) = 0;
     virtual MacCandidates collect(Binding, Ip, std::stop_token) = 0;
     virtual unsigned pin(Binding, Endpoint, const Mac&) = 0;
+    virtual void checkPin(Binding binding, Endpoint endpoint, const Mac& mac, unsigned owned = 0) {
+        if (owned) renewPin(owned);
+        else releasePin(pin(binding, endpoint, mac));
+    }
     virtual void renewPin(unsigned handle) = 0;
     virtual void releasePin(unsigned handle) = 0;
 };

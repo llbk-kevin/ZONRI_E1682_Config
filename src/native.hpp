@@ -28,7 +28,7 @@ public:
     void verify() const;
     void release();
     static void recover();
-    static void check(Binding binding, Ip target, DWORD owner);
+    static void check(Binding binding, Ip target, DWORD owner, bool owned = false);
     static bool recoveryPending(NET_IFINDEX index, Ip target);
 private:
     MIB_IPNET_ROW2 row_{};

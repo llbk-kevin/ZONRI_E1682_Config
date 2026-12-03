@@ -10,7 +10,7 @@
 
 namespace e1682 {
 namespace {
-enum class Operation : DWORD { startup, address, renewAddress, releaseAddress, capture, captureState, cancelCapture, pin, renewPin, releasePin };
+enum class Operation : DWORD { startup, address, renewAddress, releaseAddress, capture, captureState, cancelCapture, pin, renewPin, releasePin, checkOwnedPin };
 constexpr auto serviceLost = L"网络权限助手已断开 / Privileged network helper disconnected";
 constexpr auto captureErrorText = L"ARP 抓包已占用 / ARP capture is busy";
 constexpr auto invalidRequest = L"网络资源请求无效 / Invalid network resource request";
@@ -193,6 +193,10 @@ MacCandidates ElevatedNetwork::collect(Binding binding, Ip target, std::stop_tok
 unsigned ElevatedNetwork::pin(Binding binding, Endpoint endpoint, const Mac& mac) {
     return exchange({Operation::pin, 0, binding, {}, endpoint.ip, mac, endpoint.port}).slot;
 }
+void ElevatedNetwork::checkPin(Binding binding, Endpoint endpoint, const Mac& mac, unsigned owned) {
+    if (owned) exchange({Operation::checkOwnedPin, owned, binding, {}, endpoint.ip, mac, endpoint.port});
+    else NetworkService::checkPin(binding, endpoint, mac);
+}
 void ElevatedNetwork::renewPin(unsigned handle) { exchange({Operation::renewPin, handle}); }
 void ElevatedNetwork::releasePin(unsigned handle) { exchange({Operation::releasePin, handle}); }
 
@@ -311,6 +315,15 @@ int serveNetworkRequests(DWORD parent) {
                 slot->binding = req.binding;
                 slot->endpoint = {req.ip, req.port};
                 reply.slot = static_cast<unsigned>(slot - pins.begin() + 1);
+                break;
+            }
+            case Operation::checkOwnedPin: {
+                if (!neighborError.empty()) throw Failure{neighborError};
+                auto& entry = handle(req.slot, pins);
+                if (!entry.pin || entry.binding.index != req.binding.index ||
+                    entry.endpoint.ip != req.ip || !req.port) throw Failure{invalidRequest};
+                entry.pin->verify();
+                NeighborPin::check(req.binding, req.ip, parent, true);
                 break;
             }
             case Operation::releasePin:

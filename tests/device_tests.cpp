@@ -57,7 +57,7 @@ void codec() {
     expectFailure([&] { decodeInfo(std::span{frame}.first(11)); });
 }
 
-enum class MockMode { normal, badHeader, timeout, drops, configuration, failRate, networkRefresh, stagedReadback };
+enum class MockMode { normal, badHeader, timeout, drops, configuration, failRate, networkRefresh, stagedReadback, dropMac, loseMacRead, dropNetwork };
 class Mock {
 public:
     explicit Mock(MockMode mode = MockMode::normal) : mode_(mode) {
@@ -90,6 +90,7 @@ public:
     Network staged() const { std::scoped_lock lock(settingsMutex_); return staged_; }
     unsigned macRestores() const { return macRestores_; }
     unsigned networkWrites() const { return networkWrites_; }
+    unsigned restarts() const { return restarts_; }
     void overrideNetwork(Endpoint endpoint, const Mac& mac) {
         std::scoped_lock lock(settingsMutex_);
         active_.endpoint = endpoint;
@@ -99,7 +100,8 @@ public:
     }
     static constexpr Mac storedMac{0x02,0x10,0x20,0x30,0x40,0x52};
 private:
-    bool configured() const { return mode_ == MockMode::configuration || mode_ == MockMode::failRate || mode_ == MockMode::networkRefresh || mode_ == MockMode::stagedReadback; }
+    bool configured() const { return mode_ == MockMode::configuration || mode_ == MockMode::failRate || mode_ == MockMode::networkRefresh || mode_ == MockMode::stagedReadback || mode_ == MockMode::dropMac ||
+        mode_ == MockMode::loseMacRead || mode_ == MockMode::dropNetwork; }
     void reply(SOCKET socket, const Bytes& frame, bool split = false) {
         const auto head = split ? 9u : static_cast<unsigned>(frame.size());
         send(socket, reinterpret_cast<const char*>(frame.data()), head, 0);
@@ -134,7 +136,7 @@ private:
                     switch (buffer[3] | (buffer[4] << 8)) {
                     case 0xa452: {
                         const auto count = ++reads_;
-                        if (mode_ == MockMode::timeout) break;
+                        if (mode_ == MockMode::timeout || (mode_ == MockMode::loseMacRead && macRestores_)) break;
                         if (mode_ == MockMode::drops && count > 1) {
                             restart = true;
                             break;
@@ -176,6 +178,7 @@ private:
                         if (size == 11 && buffer[5] == 0x12 && buffer[6] == 0x34 && buffer[7] == 1 && buffer[8] == 0x1f) {
                             active_.mac = staged_.mac = storedMac;
                             ++macRestores_;
+                            if (mode_ == MockMode::dropMac || mode_ == MockMode::loseMacRead) restart = true;
                         }
                         break;
                     }
@@ -186,10 +189,12 @@ private:
                             std::scoped_lock lock(settingsMutex_);
                             staged_ = decodeInfo(frame).network;
                             ++networkWrites_;
+                            if (mode_ == MockMode::dropNetwork) restart = true;
                         }
                         break;
                     }
                     case 0xa4c0:
+                        ++restarts_;
                         { std::scoped_lock lock(settingsMutex_); active_ = staged_; }
                         ++boot_;
                         range_ = savedRange_;
@@ -205,7 +210,7 @@ private:
     }
     mutable std::mutex settingsMutex_;
     Network active_{}, staged_{};
-    std::atomic<unsigned> macRestores_{}, networkWrites_{};
+    std::atomic<unsigned> macRestores_{}, networkWrites_{}, restarts_{};
     std::atomic<unsigned> connections_{};
     std::atomic<bool> reportNetwork_{};
     MockMode mode_;
@@ -327,7 +332,7 @@ void discoveryProgress() {
 class TestNetwork : public NetworkService {
 public:
     MacCandidates candidates{};
-    std::atomic<unsigned> selected{}, pins{}, updates{};
+    std::atomic<unsigned> selected{}, pins{}, updates{}, preflights{};
     std::atomic<bool> collecting{};
     std::wstring unavailable;
     bool stall{};
@@ -347,6 +352,11 @@ public:
         check(same != candidates.values.end() && !selected, "native mapping is serialized");
         ++pins;
         return selected = static_cast<unsigned>(same - candidates.values.begin() + 1);
+    }
+    void checkPin(Binding, Endpoint target, const Mac&, unsigned owned) override {
+        check(target.ip == factoryIp && (!owned || owned == selected), "preflight on the correct link lease");
+        ++preflights;
+        if (!unavailable.empty()) throw Failure{unavailable};
     }
     void renewPin(unsigned handle) override {
         check(handle == selected, "renew same mapping");
@@ -472,8 +482,8 @@ void stagedNetworkReadback() {
     check(verified.info->network == changed, "restart verifies the requested address and original MAC");
 }
 void restoreTests() {
-    auto attach = [](Mock& mock) {
-        return std::make_unique<Session>(false, [] {}, nullptr,
+    auto attach = [](Mock& mock, TestNetwork* backend = nullptr) {
+        return std::make_unique<Session>(backend != nullptr, [] {}, backend,
             [&mock](Connection& c, Endpoint endpoint, Binding, std::stop_token stop) {
                 if (endpoint != mock.network().endpoint) throw Failure{L"Wrong mock endpoint"};
                 c.open(mock.endpoint(), {}, stop);
@@ -489,7 +499,9 @@ void restoreTests() {
         s.submit(j);
     };
     Mock mock(MockMode::configuration);
-    auto session = attach(mock);
+    TestNetwork backend;
+    backend.candidates.values[0] = mock.network().mac;
+    auto session = attach(mock, &backend);
     const auto old = mock.network();
     connect(*session, old.endpoint);
     recover(*session, flag(Field::ip));
@@ -504,18 +516,22 @@ void restoreTests() {
     session->startScan({}, wanted.endpoint.port, {{wanted.endpoint.ip,32}});
     const auto scan = waitEvent(*session, [](const Event& e){ return e.kind==EventKind::progress && e.progress.finished; }, 3s);
     check(scan.progress.found==1 && scan.progress.checked==1 && mock.connections()==accepts, "verified moved endpoint rediscovered");
-    recover(*session, flag(Field::mac) | flag(Field::port) | flag(Field::range) | flag(Field::rate));
-    waitEvent(*session, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 8s);
+    Mock local(MockMode::configuration);
+    auto isolated = attach(local);
+    connect(*isolated, local.network().endpoint);
+    wanted = local.network();
+    recover(*isolated, flag(Field::mac) | flag(Field::port) | flag(Field::range) | flag(Field::rate));
+    waitEvent(*isolated, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 8s);
     wanted.endpoint.port = 6000;
     wanted.mac = Mock::storedMac;
-    check(mock.staged() == wanted && mock.macRestores() == 1 && mock.networkWrites() == 2,
+    check(local.staged() == wanted && local.macRestores() == 1 && local.networkWrites() == 1,
         "stored MAC read before combined network write");
-    session->submit(Job{Action::restart});
-    auto after = waitEvent(*session, [](const Event& e){ return e.info && e.info->boot == 15; }, 9s);
+    isolated->submit(Job{Action::restart});
+    auto after = waitEvent(*isolated, [](const Event& e){ return e.info && e.info->boot == 14; }, 9s);
     check(after.info->network == wanted && after.info->range == 2 && after.info->divider == 650, "combined restore verified after reboot");
-    recover(*session, flag(Field::mac));
-    waitEvent(*session, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 4s);
-    check(mock.macRestores() == 2 && mock.networkWrites() == 2, "MAC-only restore uses dedicated command");
+    recover(*isolated, flag(Field::mac));
+    waitEvent(*isolated, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 4s);
+    check(local.macRestores() == 2 && local.networkWrites() == 1, "MAC-only restore uses dedicated command");
     Mock refreshed(MockMode::networkRefresh);
     auto another = attach(refreshed);
     connect(*another, refreshed.network().endpoint);
@@ -530,6 +546,160 @@ void restoreTests() {
     auto failed = waitEvent(*failing, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::offline; }, 5s);
     check(failed.text.find(L"Completed range; Restore sample rate failed") != failed.text.npos &&
           broken.macRestores() == 0 && broken.networkWrites() == 0, "completed and failed steps reported, later steps skipped");
+}
+void sharedFactoryTests() {
+    const auto phase = [](Session& session, Phase state) {
+        return waitEvent(session, [state](const Event& event) { return event.kind == EventKind::state && event.phase == state; }, 13s);
+    };
+    const auto restore = [](Session& session, Fields fields) {
+        Job job{Action::restore};
+        job.fields = fields;
+        session.submit(job);
+    };
+    const auto write = [](Session& session, const Network& network) {
+        Job job{Action::network};
+        job.network = network;
+        session.submit(job);
+    };
+    Mock incoming(MockMode::dropMac);
+    Mock other(MockMode::configuration);
+    const Endpoint shared{factoryIp, 6000};
+    const Mac otherMac{2,0,0,0,0,25};
+    const auto old = incoming.network();
+    other.overrideNetwork(shared, otherMac);
+    TestNetwork helper;
+    helper.candidates.values[0] = Mock::storedMac;
+    helper.candidates.values[1] = otherMac;
+    std::atomic<bool> wrong{};
+    const auto open = [&](Connection& connection, Endpoint endpoint, Binding, std::stop_token stop) {
+        if (endpoint == shared) {
+            check(helper.selected == 1, "shared restart and retry must use expected MAC");
+            connection.open(wrong ? other.endpoint() : incoming.endpoint(), {}, stop);
+        } else {
+            check(endpoint == incoming.network().endpoint, "same physical source endpoint");
+            connection.open(incoming.endpoint(), {}, stop);
+        }
+    };
+    {
+        Session denied(false, [] {}, nullptr, open);
+        denied.submit(Job{Action::connect, {old.endpoint}});
+        phase(denied, Phase::ready);
+        restore(denied, 127);
+        check(phase(denied, Phase::ready).text.find(L"privileged network helper") != std::wstring::npos &&
+              incoming.networkWrites() == 0 && incoming.macRestores() == 0 && incoming.saves() == 0,
+              "reject full restore before any writes without helper");
+    }
+    Session session(true, [] {}, &helper, open);
+    session.submit(Job{Action::connect, {old.endpoint}});
+    check(phase(session, Phase::ready).path == LinkPath::tcp, "plain TCP path reported");
+    helper.unavailable = L"目标已有静态邻居映射 / Target already has a static neighbor entry";
+    restore(session, 127);
+    check(phase(session, Phase::ready).text.find(L"static neighbor") != std::wstring::npos &&
+          incoming.networkWrites() == 0 && incoming.macRestores() == 0 && incoming.saves() == 0,
+          "helper protection failure happens before writing any field");
+    helper.unavailable.clear();
+    restore(session, 127);
+    check(phase(session, Phase::restartPending).text.find(L"factory IP can be shared") != std::wstring::npos &&
+          incoming.network() == Network{old.endpoint,old.gateway,old.mask,Mock::storedMac} &&
+          incoming.staged().endpoint == shared && incoming.staged().mac == Mock::storedMac &&
+          incoming.saves() == 2 && incoming.macRestores() == 1 && incoming.networkWrites() == 1,
+          "full restore confirms a changed MAC after TCP loss and stages the network last");
+    helper.unavailable = L"网络权限助手已断开 / Privileged network helper disconnected";
+    session.submit(Job{Action::restart});
+    check(phase(session, Phase::restartPending).text.find(L"failed before restart") != std::wstring::npos &&
+          !incoming.restarts(), "a lost helper blocks reboot while the original address is usable");
+    helper.unavailable.clear();
+    wrong = true;
+    session.submit(Job{Action::restart});
+    const auto failed = phase(session, Phase::offline);
+    check(failed.text.find(L"does not match") != std::wstring::npos && failed.text.find(formatHex(Mock::storedMac)) != std::wstring::npos &&
+          !helper.selected && !other.networkWrites() && !other.restarts(),
+          "wrong MAC stops verification without touching the other board");
+    wrong = false;
+    session.submit(Job{Action::connect, {shared}});
+    check(phase(session, Phase::ready).path == LinkPath::directed && helper.selected == 1,
+          "manual retry keeps the directed target and verifies original board");
+    const auto beforeGuard = incoming.saves();
+    restore(session, flag(Field::mac) | flag(Field::range));
+    check(phase(session, Phase::ready).text.find(L"unique IP") != std::wstring::npos &&
+          incoming.saves() == beforeGuard && incoming.macRestores() == 1,
+          "shared source rejects even a previously known stored MAC before any writes");
+    restore(session, flag(Field::rate));
+    check(phase(session, Phase::ready).path == LinkPath::directed && incoming.saves() == beforeGuard + 1,
+          "safe individual restoration remains available on the shared source");
+    auto independent = incoming.network();
+    independent.endpoint = old.endpoint;
+    independent.gateway = old.gateway;
+    write(session, independent);
+    phase(session, Phase::restartPending);
+    session.submit(Job{Action::restart});
+    check(phase(session, Phase::ready).path == LinkPath::tcp && !helper.selected,
+          "move the selected MAC away from the shared address via TCP after reboot");
+    auto factory = restoredNetwork(independent, flag(Field::ip) | flag(Field::gateway) | flag(Field::port));
+    write(session, factory);
+    phase(session, Phase::restartPending);
+    session.cancel();
+    check(phase(session, Phase::offline).text.find(L"pending verification") != std::wstring::npos,
+          "cancel preserves known source, target and MAC");
+    session.submit(Job{Action::connect, {independent.endpoint}});
+    phase(session, Phase::restartPending);
+    session.submit(Job{Action::restart});
+    check(phase(session, Phase::ready).path == LinkPath::directed && !other.networkWrites(),
+          "manual factory IP follows the same rule and verification");
+    session.cancel();
+    phase(session, Phase::offline);
+
+    {
+        Session sharedPeer(true, [] {}, &helper, [&](Connection& connection, Endpoint, Binding, std::stop_token stop) {
+            check(helper.selected == 2, "select the other peer by MAC");
+            connection.open(other.endpoint(), {}, stop);
+        });
+        sharedPeer.submit(Job{Action::connect, {shared, {}, {}, otherMac, true}});
+        phase(sharedPeer, Phase::ready);
+        restore(sharedPeer, flag(Field::mac));
+        check(phase(sharedPeer, Phase::ready).text.find(L"unique IP") != std::wstring::npos &&
+              !other.macRestores(), "shared source with different stored MAC is blocked as well");
+    }
+    {
+        Mock combination(MockMode::configuration);
+        Session partial(true, [] {}, &helper, [&](Connection& connection, Endpoint, Binding, std::stop_token stop) {
+            connection.open(combination.endpoint(), {}, stop);
+        });
+        const auto before = combination.network();
+        partial.submit(Job{Action::connect, {before.endpoint}});
+        phase(partial, Phase::ready);
+        restore(partial, flag(Field::ip) | flag(Field::gateway));
+        phase(partial, Phase::restartPending);
+        check(combination.staged() == restoredNetwork(before, flag(Field::ip) | flag(Field::gateway)) &&
+              !combination.macRestores() && !combination.saves(), "restore IP plus gateway preserves all other fields");
+    }
+
+    Mock uncertain(MockMode::loseMacRead);
+    Session unresolved(false, [] {}, nullptr, [&](Connection& connection, Endpoint, Binding, std::stop_token stop) {
+        connection.open(uncertain.endpoint(), {}, stop);
+    });
+    unresolved.submit(Job{Action::connect, {uncertain.network().endpoint}});
+    phase(unresolved, Phase::ready);
+    restore(unresolved, flag(Field::mac) | flag(Field::port));
+    const auto uncertainResult = phase(unresolved, Phase::offline);
+    check(uncertainResult.text.find(L"this step is unverified") != std::wstring::npos &&
+          uncertainResult.text.find(L"original endpoint") != std::wstring::npos &&
+          uncertain.macRestores() == 1 && !uncertain.networkWrites(),
+          "lost MAC readback preserves its original endpoint and stops before network write");
+
+    Mock interrupted(MockMode::dropNetwork);
+    Session dropped(false, [] {}, nullptr, [&](Connection& connection, Endpoint, Binding, std::stop_token stop) {
+        connection.open(interrupted.endpoint(), {}, stop);
+    });
+    dropped.submit(Job{Action::connect, {interrupted.network().endpoint}});
+    phase(dropped, Phase::ready);
+    auto future = interrupted.network();
+    ++future.endpoint.port;
+    write(dropped, future);
+    const auto intent = waitEvent(dropped, [](const Event& event) { return event.pending && event.uncertain; }, 4s);
+    check(intent.pending == future && intent.previous == interrupted.network(), "target and source retained before send");
+    check(phase(dropped, Phase::offline).text.find(L"pending verification") != std::wstring::npos &&
+          interrupted.networkWrites() == 1, "connection loss after send retains pending stage");
 }
 void updateTests() {
     auto compare = [](std::string_view tag) {
@@ -780,6 +950,7 @@ int main(int argc, char** argv) {
             return *ip;
         };
         if (mode == "--native-session") nativeSessionTests();
+        else if (mode == "--shared-factory") sharedFactoryTests();
         else if (mode == "--hardware") {
             const auto port = argc > 3 ? std::stoul(argv[3]) : 6000u;
             check(port && port <= 65535, "invalid TCP port");

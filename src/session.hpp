@@ -46,6 +46,7 @@ struct ScanProgress {
     std::vector<std::pair<Subnet, std::wstring>> skipped;
     std::wstring nativeNote;
 };
+enum class LinkPath { none, tcp, directed };
 enum class EventKind { state, snapshot, hit, networkPending, progress };
 struct Event {
     EventKind kind{};
@@ -58,6 +59,8 @@ struct Event {
     std::wstring adapterKey;
     ScanProgress progress;
     Fields applied{};
+    LinkPath path{};
+    bool directed{}, uncertain{}, verified{};
 };
 
 class Session {
@@ -76,7 +79,7 @@ private:
     void emit(Event event);
     void state(Phase phase, std::wstring text);
     void snapshot(const Info& info, Fields applied = 0);
-    void pendingEvent(Fields applied = 0);
+    void pendingEvent(Fields applied = 0, bool verified = false);
     struct ProbeAddress {
         NET_IFINDEX index{};
         Ip ip{};
@@ -94,8 +97,14 @@ private:
     void renewPin(bool force = false);
     Info readTarget(const Target& target, std::stop_token stop);
     void fail(const std::wstring& message);
-    void checkDestination(const Info& before, const Network& desired, std::stop_token stop);
-    void stageNetwork(const Info& before, const Network& desired, Fields applied, std::stop_token stop);
+    Target networkTarget(const Network& desired) const;
+    Target checkDestination(const Info& before, const Network& desired, std::stop_token stop);
+    void stageNetwork(const Info& before, const Network& desired, Target target, Fields applied, std::stop_token stop);
+    void clearPending(bool verified);
+    std::wstring pendingStatus(bool offLink = false) const;
+    Target retryTarget(Target requested) const;
+    Info readRestoredMac(const Info& before, std::stop_token stop, bool reconnect);
+    void confirmMac(const Info& before, const Info& current);
     bool verified(const Info& before, const Info& after) const;
     Fields pendingAdc_{};
     void restore(Fields fields, std::stop_token stop);
@@ -114,7 +123,9 @@ private:
     unsigned pin_{};
     Clock::time_point nextPinRenewal_{};
     Target active_{};
-    std::optional<Info> last_, pendingBoard_;
+    std::optional<Info> last_, pendingBoard_, unverifiedMac_;
+    std::optional<Target> pendingTarget_;
+    bool networkUncertain_{}, restartRequested_{};
     std::optional<Network> previous_, pending_;
     bool online_{};
     std::mutex endpointMutex_;

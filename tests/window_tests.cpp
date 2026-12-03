@@ -175,7 +175,7 @@ void checkStatusBar(HWND w, int dpi) {
     wchar_t className[32]{};
     GetClassNameW(bar, className, static_cast<int>(std::size(className)));
     check(std::wstring_view(className) == STATUSCLASSNAMEW &&
-          SendMessageW(bar, SB_GETPARTS, 0, 0) == 4, "native status bar with three messages and a margin");
+          SendMessageW(bar, SB_GETPARTS, 0, 0) == 5, "native status bar with connection path and a margin");
     RECT client{};
     GetClientRect(w, &client);
     MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
@@ -184,8 +184,8 @@ void checkStatusBar(HWND w, int dpi) {
     check(footer.left == client.left && footer.right == client.right &&
           footer.bottom == client.bottom && footer.top < footer.bottom,
           "status bar stays within the client bottom");
-    RECT part[4]{};
-    for (int i = 0; i < 4; ++i)
+    RECT part[5]{};
+    for (int i = 0; i < 5; ++i)
         check(SendMessageW(bar, SB_GETRECT, i, reinterpret_cast<LPARAM>(&part[i])) != FALSE &&
               part[i].left < part[i].right && (i == 0 || part[i].left >= part[i-1].right),
               "status panes overlap or have no width");

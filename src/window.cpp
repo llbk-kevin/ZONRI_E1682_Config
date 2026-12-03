@@ -293,6 +293,8 @@ private:
             text += L"   " + tr(L"旧地址 / Previous") + L" " + formatEndpoint(previous_->endpoint) +
                     L" → " + formatEndpoint(pending_->endpoint);
         setStatusPart(0, text);
+        setStatusPart(3, linkPath_ == LinkPath::directed ? tr(L"按 MAC 定向 / MAC-directed TCP") :
+                         linkPath_ == LinkPath::tcp ? tr(L"普通 TCP / Standard TCP") : L"");
     }
     void setTooltip(int id, const std::wstring& text) {
         if (!tooltip_) return;
@@ -715,7 +717,8 @@ private:
         const int margin = metrics_.footerInset;
         const int readPart = std::min(readWidth, (statusWidth - margin) / 3);
         const int connectionPart = margin + (statusWidth - margin - readPart) * 2 / 5;
-        const std::array parts{margin, connectionPart, connectionPart + readPart, -1};
+        const int pathWidth = std::min(scale(142), statusWidth / 4);
+        const std::array parts{margin, connectionPart, connectionPart + readPart, statusWidth - pathWidth, -1};
         if (parts != footerParts_) {
             SendDlgItemMessageW(hwnd_, statusBar, SB_SETPARTS, parts.size(), reinterpret_cast<LPARAM>(parts.data()));
             if (footerParts_.back() != -1)
@@ -1102,6 +1105,7 @@ private:
             switch (event.kind) {
             case EventKind::state:
                 phase_ = event.phase;
+                linkPath_ = event.path;
                 statusText_ = event.text;
                 statusError_ = (phase_ == Phase::offline &&
                                 statusText_.find(L"未连接 / Disconnected") == std::wstring::npos &&
@@ -1138,7 +1142,7 @@ private:
             }
             case EventKind::hit: renderHit(*event.hit); break;
             case EventKind::networkPending:
-                if (!event.pending && pending_ && previous_) {
+                if (event.verified && !event.pending && pending_ && previous_) {
                     for (std::size_t i = 0; i < hits_.size(); ++i) {
                         auto& hit = hits_[i];
                         if (hit.target.endpoint != previous_->endpoint || hit.target.adapter.key != event.adapterKey ||
@@ -1147,7 +1151,7 @@ private:
                         hit.target.subnet = {pending_->endpoint.ip & prefixMask(24), 24};
                         hit.info.network = *pending_;
                         hit.target.expectedMac = pending_->mac;
-                        if (pending_->endpoint.ip != previous_->endpoint.ip) hit.target.directed = false;
+                        hit.target.directed = event.directed;
                         auto endpoint = formatEndpoint(hit.target.endpoint);
                         auto address = formatHex(hit.info.network.mac);
                         ListView_SetItemText(control(results), static_cast<int>(i), 0, endpoint.data());
@@ -1622,7 +1626,8 @@ private:
     }
     HWND hwnd_{}, tooltip_{};
     HFONT font_{}, sectionFont_{};
-    std::array<std::wstring, 3> statusParts_;
+    std::array<std::wstring, 4> statusParts_;
+    LinkPath linkPath_{};
     struct LayoutMetrics {
         int line{}, titleHeight{}, field{}, actionWidth{}, readWidth{}, labelWidth{}, listMinimum{};
         int adapterHeight{}, filterHeight{}, rangeHeight{}, verticalBar{}, horizontalBar{}, footerInset{};
@@ -1632,7 +1637,7 @@ private:
     std::array<std::optional<RECT>, lastControl + 1> placements_;
     std::array<std::array<int, 3>, 2> scrollbar_{};
     SIZE footerClient_{};
-    std::array<int, 4> footerParts_{};
+    std::array<int, 5> footerParts_{};
     int footerHeight_{}, columnWidth_{-1};
     bool highContrast_{}, customVisible_{true}, columnFitPending_{};
     HBRUSH dirtyBrush_{}, infoBrush_{};

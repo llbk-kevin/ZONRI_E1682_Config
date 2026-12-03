@@ -16,6 +16,7 @@ public:
     void release(unsigned handle) noexcept override;
     MacCandidates collect(Binding binding, Ip target, std::stop_token stop) override;
     unsigned pin(Binding binding, Endpoint endpoint, const Mac& mac) override;
+    void checkPin(Binding binding, Endpoint endpoint, const Mac& mac, unsigned owned) override;
     void renewPin(unsigned handle) override;
     void releasePin(unsigned handle) override;
 private:

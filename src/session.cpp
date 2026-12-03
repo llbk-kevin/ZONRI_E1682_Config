@@ -9,7 +9,8 @@
 namespace e1682 {
 namespace {
 constexpr auto connected = L"已连接 / Connected";
-constexpr auto restartPending = L"已发送网络设置，等待重启 / Network settings sent, restart required";
+constexpr auto identityMismatch = L"连接读回的 MAC 或地址与所选设备不符 / Readback MAC or endpoint does not match the selected device";
+constexpr auto macRequiresUnique = L"恢复 MAC 需要先给所选板卡分配独立 IP；尚未写入设备 / Move the selected board to a unique IP before restoring its MAC; no device writes were made";
 
 bool matchesBoard(const Info& expected, const Info& received, const Mac& mac) {
     return expected.id == received.id && expected.hardware == received.hardware &&
@@ -76,6 +77,7 @@ void Session::state(Phase phase, std::wstring text) {
     event.kind = EventKind::state;
     event.phase = phase;
     event.text = std::move(text);
+    if (online_) event.path = active_.directed ? LinkPath::directed : LinkPath::tcp;
     emit(std::move(event));
 }
 void Session::snapshot(const Info& info, Fields applied) {
@@ -97,13 +99,16 @@ void Session::snapshot(const Info& info, Fields applied) {
     event.applied = applied;
     emit(std::move(event));
 }
-void Session::pendingEvent(Fields applied) {
+void Session::pendingEvent(Fields applied, bool verified) {
     Event event{};
     event.kind = EventKind::networkPending;
     event.applied = applied;
     event.previous = previous_;
     event.adapterKey = sessionAdapter_.key;
     event.pending = pending_;
+    event.directed = pendingTarget_ && pendingTarget_->directed;
+    event.uncertain = networkUncertain_;
+    event.verified = verified;
     emit(std::move(event));
 }
 void Session::closeLink() {
@@ -124,7 +129,17 @@ std::wstring Session::disconnect() {
 }
 void Session::fail(const std::wstring& message) {
     auto cleanup = disconnect();
-    state(Phase::offline, cleanup.empty() ? message : std::move(cleanup));
+    auto detail = message;
+    if (pendingTarget_) {
+        const auto target = formatEndpoint(pendingTarget_->endpoint) + L" · MAC " + formatHex(*pendingTarget_->expectedMac);
+        detail = side(message, false) + L"；待核验 " + target + L" / " + side(message, true) + L"; pending verification " + target;
+    } else if (unverifiedMac_) {
+        const auto source = formatEndpoint(unverifiedMac_->network.endpoint) + L" · MAC " + formatHex(unverifiedMac_->network.mac);
+        detail = side(message, false) + L"；原端点 " + source + L" / " + side(message, true) + L"; original endpoint " + source;
+    }
+    if (!cleanup.empty()) detail = side(detail, false) + L"；" + side(cleanup, false) +
+                                      L" / " + side(detail, true) + L"; " + side(cleanup, true);
+    state(Phase::offline, std::move(detail));
 }
 void Session::renewPin(bool force) {
     if (pin_ && (force || Clock::now() >= nextPinRenewal_)) {
@@ -135,24 +150,22 @@ void Session::renewPin(bool force) {
 Info Session::readTarget(const Target& target, std::stop_token stop) {
     renewPin();
     auto info = connection_.info(stop);
-    if (previous_ && pending_ && pendingBoard_ && target.endpoint == previous_->endpoint &&
+    if (pending_ && pendingBoard_ && target.endpoint == pendingBoard_->network.endpoint &&
         info.network == *pending_ && info.boot == pendingBoard_->boot &&
         matchesBoard(*pendingBoard_, info, pending_->mac)) {
-        const bool expectedOriginal = target.expectedMac && *target.expectedMac == previous_->mac;
-        const bool sameSocket = online_ && active_.endpoint == target.endpoint &&
-                                active_.expectedMac == target.expectedMac;
-        // Firmware can report the staged values while its TCP endpoint is still the old one.
-        // For a staged MAC change, also require a previously verified or pinned connection.
-        if ((!target.expectedMac || expectedOriginal) &&
-            (info.network.mac == previous_->mac || (expectedOriginal && ((target.directed && pin_) || sameSocket))))
-            info.network = *previous_;
+        const auto& original = pendingBoard_->network;
+        // A staged IP/MAC can appear in A452 before the old TCP endpoint changes.
+        if ((!target.expectedMac || *target.expectedMac == original.mac) &&
+            (info.network.mac == original.mac || (target.directed && pin_) || target.endpoint.ip != factoryIp))
+            info.network = original;
     }
     if (target.expectedMac && (info.network.mac != *target.expectedMac || info.network.endpoint != target.endpoint))
-        throw Failure{L"连接读回的 MAC 或地址与所选设备不符 / Readback MAC or endpoint does not match the selected device"};
+        throw Failure{identityMismatch};
     return info;
 }
 
 void Session::run(std::stop_token stop) {
+    bool cancellationReported = false;
     while (!stop.stop_requested()) {
         std::optional<Job> job;
         std::stop_token operation;
@@ -164,8 +177,8 @@ void Session::run(std::stop_token stop) {
             if (cancel_.stop_requested()) {
                 cancel_ = std::stop_source{};
                 lock.unlock();
-                auto cleanup = disconnect();
-                state(Phase::offline, cleanup.empty() ? L"已断开或取消 / Disconnected or cancelled" : cleanup);
+                if (!std::exchange(cancellationReported, false))
+                    fail(L"已断开或取消 / Disconnected or cancelled");
                 continue;
             }
             job.swap(job_);
@@ -178,11 +191,11 @@ void Session::run(std::stop_token stop) {
                 snapshot(readTarget(active_, operation));
             }
         } catch (const Cancelled&) {
-            disconnect();
+            cancellationReported = operation.stop_requested();
+            fail(L"已取消；发送结果或重启状态待核验 / Cancelled; sent settings or restart may need verification");
         } catch (const Failure& error) {
-            auto message = error.message;
-
-            fail(message);
+            cancellationReported = operation.stop_requested();
+            fail(error.message);
         } catch (const std::exception&) {
             fail(L"发生内部错误 / Internal error");
         }
@@ -492,7 +505,7 @@ void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet>
 }
 
 Network restoredNetwork(Network net, Fields fields) {
-    if (has(fields, Field::ip)) net.endpoint.ip = 0xc0a801fa;
+    if (has(fields, Field::ip)) net.endpoint.ip = factoryIp;
     if (has(fields, Field::port)) net.endpoint.port = 6000;
     if (has(fields, Field::gateway)) net.gateway = 0xc0a80101;
     if (has(fields, Field::mask)) net.mask = 0xffffff00;
@@ -506,23 +519,70 @@ bool Session::verified(const Info& before, const Info& after) const {
            (!has(pendingAdc_, Field::rate) || after.divider == 650);
 }
 
+void Session::clearPending(bool verified) {
+    pending_.reset();
+    previous_.reset();
+    pendingBoard_.reset();
+    pendingAdc_ = 0;
+    networkUncertain_ = restartRequested_ = false;
+    pendingEvent(0, verified);
+    pendingTarget_.reset();
+}
+
+std::wstring Session::pendingStatus(bool offLink) const {
+    std::wstring zh = networkUncertain_ ? L"网络写入结果待确认" : L"已发送网络设置，等待重启";
+    std::wstring en = networkUncertain_ ? L"Network write result is uncertain" : L"Network settings sent, restart required";
+    if (pendingTarget_ && pendingTarget_->endpoint.ip == factoryIp) {
+        zh += L"；出厂 IP 可共享，重启后按 MAC 连接本设备";
+        en += L"; factory IP can be shared, reconnect by MAC after restart";
+    }
+    if (offLink) {
+        zh += L"；网关与 IP 不同网段";
+        en += L"; gateway is outside the IP subnet";
+    }
+    return zh + L" / " + en;
+}
+
+Target Session::retryTarget(Target requested) const {
+    if (!pendingTarget_ || !pendingBoard_) return requested;
+    const auto& source = pendingBoard_->network;
+    const bool oldEndpoint = requested.endpoint == source.endpoint &&
+        (!requested.expectedMac || *requested.expectedMac == source.mac ||
+         (previous_ && *requested.expectedMac == previous_->mac));
+    const bool newEndpoint = requested.endpoint == pendingTarget_->endpoint &&
+        (!requested.expectedMac || requested.expectedMac == pendingTarget_->expectedMac);
+    if (newEndpoint && (restartRequested_ || !oldEndpoint)) return *pendingTarget_;
+    if (oldEndpoint) {
+        auto original = active_;
+        original.endpoint = source.endpoint;
+        original.expectedMac = source.mac;
+        original.directed = original.directed || source.endpoint.ip == factoryIp;
+        return original;
+    }
+    throw Failure{L"请先核验原板卡的待处理设置 / Verify the original board's pending settings first"};
+}
+
 void Session::finishRestart(std::stop_token stop) {
-    const auto before = *last_;
-    Target target = active_;
-    if (pending_) {
-        target.endpoint = pending_->endpoint;
-        target.expectedMac = pending_->mac;
-        if (pending_->endpoint.ip != active_.endpoint.ip) target.directed = false;
-        if (target.adapter.binding.index && !target.subnet.contains(target.endpoint.ip)) {
-            const auto prefix = std::clamp(static_cast<unsigned>(std::popcount(pending_->mask)), 24u, 30u);
-            target.subnet = {target.endpoint.ip & prefixMask(prefix), prefix};
+    const auto before = pendingBoard_ ? *pendingBoard_ : *last_;
+    const auto target = pendingTarget_.value_or(active_);
+    if (pending_ && target.directed) {
+        try { checkDestination(before, *pending_, stop); }
+        catch (const Failure& error) {
+            state(Phase::restartPending,
+                  L"重启前定向连接复核失败：" + side(error.message, false) +
+                  L" / MAC reconnect preflight failed before restart: " + side(error.message, true));
+            return;
         }
     }
     reserve({sessionAdapter_.binding.index, target.endpoint.ip}, true, stop);
     { std::scoped_lock lock(endpointMutex_); verifiedHit_.reset(); }
     state(Phase::restarting, L"设备正在重启 / Device restarting");
     renewPin(true);
-    connection_.restart(stop);
+    if (pending_) restartRequested_ = true;
+    try { connection_.restart(stop); }
+    catch (const Failure&) {
+        throw Failure{L"重启命令结果待核验 / Restart command result is uncertain"};
+    }
     closeLink();
     online_ = false;
     pause(stop, 5s);
@@ -535,17 +595,14 @@ void Session::finishRestart(std::stop_token stop) {
             if (verified(before, info)) {
                 online_ = true;
                 active_ = target;
-                pending_.reset();
-                previous_.reset();
-                pendingBoard_.reset();
-                pendingAdc_ = 0;
-                pendingEvent();
+                clearPending(true);
                 snapshot(info);
                 state(Phase::ready, L"重启后读回已验证 / Readback verified after restart");
                 return;
             }
             lastFailure = L"重连后身份或配置不符 / Identity or settings mismatch";
         } catch (const Failure& error) {
+            if (error.message == identityMismatch) throw;
             lastFailure = error.message;
         }
         closeLink();
@@ -559,38 +616,47 @@ void Session::execute(const Job& job, std::stop_token stop) {
         state(Phase::connecting, L"正在连接 / Connecting");
         // The board accepts one effective client. Give its previous probe or
         // user session time to close before starting another handshake.
+        auto target = retryTarget(job.target);
+        if (unverifiedMac_ && job.target.endpoint != unverifiedMac_->network.endpoint)
+            throw Failure{L"请先在原独立 IP 核验 MAC 恢复结果 / Verify the MAC recovery at its original unique IP first"};
+        if (unverifiedMac_) {
+            target = active_;
+            target.expectedMac.reset();
+        }
         Info info;
         for (unsigned attempt = 0; ; ++attempt) {
             pause(stop, attempt == 0 ? 250ms : 650ms);
             try {
-                open(job.target, stop);
-                info = readTarget(job.target, stop);
+                open(target, stop);
+                info = unverifiedMac_ ? readRestoredMac(*unverifiedMac_, stop, false) : readTarget(target, stop);
                 break;
-            } catch (const Failure&) {
+            } catch (const Failure& error) {
                 closeLink();
-                if (attempt == 2) throw;
+                if (attempt == 2 || error.message == identityMismatch) throw;
             }
         }
-        active_ = job.target;
+        const bool atPendingTarget = pending_ && pendingBoard_ && target.endpoint == pending_->endpoint;
+        const bool verifiedPending = atPendingTarget && verified(*pendingBoard_, info);
+        const bool originalAfterRestart = pendingBoard_ && restartRequested_ && !verifiedPending &&
+            target.endpoint == pendingBoard_->network.endpoint && info.boot != pendingBoard_->boot &&
+            info.network == pendingBoard_->network && matchesBoard(*pendingBoard_, info, info.network.mac);
+        if (pendingBoard_ && !verifiedPending && !originalAfterRestart &&
+            (target.endpoint != pendingBoard_->network.endpoint || info.boot != pendingBoard_->boot ||
+             !matchesBoard(*pendingBoard_, info, pendingBoard_->network.mac)))
+            throw Failure{L"待生效配置与原板卡尚未核验 / Pending settings have not been verified against the original board"};
+        active_ = target;
         active_.expectedMac = info.network.mac;
         online_ = true;
-        snapshot(info);
-        if (pending_ && pendingBoard_ && job.target.endpoint == pending_->endpoint &&
-            verified(*pendingBoard_, info)) {
-            pending_.reset();
-            previous_.reset();
-            pendingBoard_.reset();
-            pendingAdc_ = 0;
-            pendingEvent();
-            state(Phase::ready, L"新地址读回已验证 / New endpoint verified");
-        } else if (pending_ && pendingBoard_ &&
-                   !matchesBoard(*pendingBoard_, info, pendingBoard_->network.mac) &&
-                   !matchesBoard(*pendingBoard_, info, pending_->mac)) {
-            state(Phase::restartPending, L"另一台板卡的变更待验证 / Another board has pending settings");
-        } else {
-            state(pending_ ? Phase::restartPending : Phase::ready,
-                  pending_ ? restartPending : connected);
+        if (unverifiedMac_) {
+            const auto before = *unverifiedMac_;
+            confirmMac(before, info);
         }
+        if (verifiedPending || originalAfterRestart) clearPending(verifiedPending);
+        snapshot(info);
+        state(pending_ ? Phase::restartPending : Phase::ready,
+              verifiedPending ? L"新地址读回已验证 / New endpoint verified" :
+              originalAfterRestart ? L"已核验原配置，暂存网络设置未生效 / Original configuration verified; staged network settings did not take effect" :
+              pending_ ? pendingStatus() : connected);
         return;
     }
     if (!online_ || !last_) throw Failure{L"请先连接设备 / Connect to the device first"};
@@ -610,7 +676,7 @@ void Session::execute(const Job& job, std::stop_token stop) {
         return;
     }
     if (pending_) {
-        state(Phase::restartPending, restartPending);
+        state(Phase::restartPending, pendingStatus());
         return;
     }
     state(Phase::busy, L"正在应用设置 / Applying settings");
@@ -634,120 +700,223 @@ void Session::execute(const Job& job, std::stop_token stop) {
         state(Phase::ready, L"网络参数已是当前值 / Network settings already match");
         return;
     }
-    try { checkDestination(current, desired, stop); }
+    Target target;
+    try { target = checkDestination(current, desired, stop); }
     catch (const Failure& error) { state(Phase::ready, error.message); return; }
-    stageNetwork(current, desired, networkFields, stop);
-    state(Phase::restartPending, restartPending);
+    stageNetwork(current, desired, std::move(target), networkFields, stop);
+    state(Phase::restartPending, pendingStatus());
 }
-void Session::checkDestination(const Info& before, const Network& desired, std::stop_token stop) {
-    if (before.network.endpoint.ip == desired.endpoint.ip) return;
-    Target target = active_;
+
+Target Session::networkTarget(const Network& desired) const {
+    auto target = active_;
+    target.adapter = sessionAdapter_;
     target.endpoint = desired.endpoint;
-    const unsigned prefix = std::clamp(static_cast<unsigned>(std::popcount(desired.mask)), 24u, 30u);
+    target.expectedMac = desired.mac;
+    target.directed = desired.endpoint.ip == factoryIp ||
+                      (active_.directed && desired.endpoint.ip == active_.endpoint.ip);
+    const auto prefix = std::clamp(static_cast<unsigned>(std::popcount(desired.mask)), 24u, 30u);
     target.subnet = {target.endpoint.ip & prefixMask(prefix), prefix};
-    TemporaryAddress probe(service_);
-    Binding source = binding_;
-    if (elevated_ && needsAlias(target) && !target.subnet.contains(source.source))
-        source = probe.acquire(target.adapter, target.subnet, target.endpoint.ip, stop);
-    if (occupiedOnLink(target.endpoint.ip, source, before.network.mac))
-        throw Failure{L"目标 IP 已被使用 / Target IP is already in use"};
+    return target;
 }
-void Session::stageNetwork(const Info& before, const Network& desired, Fields applied, std::stop_token stop) {
+
+Target Session::checkDestination(const Info& before, const Network& desired, std::stop_token stop) {
+    auto target = networkTarget(desired);
+    const bool changedIp = before.network.endpoint.ip != target.endpoint.ip;
+    if (!target.directed && !changedIp) return target;
+    if (target.directed && (!elevated_ || !service_))
+        throw Failure{L"共享出厂 IP 需要管理员网络助手按 MAC 重连；尚未写入设备 / The shared factory IP requires the privileged network helper for MAC reconnect; no device writes were made"};
+    const ProbeAddress address{target.adapter.binding.index, target.endpoint.ip};
+    bool releaseProbe{};
+    if (changedIp) {
+        std::scoped_lock lock(endpointMutex_);
+        releaseProbe = !reserved_.contains(address);
+    }
+    const auto clearProbe = [&] {
+        if (!releaseProbe) return;
+        std::scoped_lock lock(endpointMutex_);
+        reserved_.erase(address);
+    };
+    try {
+        if (changedIp) reserve(address, true, stop);
+        TemporaryAddress probe(service_);
+        Binding source = target.adapter.binding.index ? target.adapter.binding : binding_;
+        if (target.subnet.contains(binding_.source)) source = binding_;
+        if (elevated_ && needsAlias(target) && !target.subnet.contains(source.source))
+            source = probe.acquire(target.adapter, target.subnet, target.endpoint.ip, stop);
+        if (target.directed) {
+            service_->checkPin(source, target.endpoint, desired.mac, changedIp ? 0 : pin_);
+        } else if (occupiedOnLink(target.endpoint.ip, source, before.network.mac)) {
+            throw Failure{L"目标 IP 已被使用 / Target IP is already in use"};
+        }
+    } catch (...) {
+        clearProbe();
+        throw;
+    }
+    clearProbe();
+    return target;
+}
+
+void Session::stageNetwork(const Info& before, const Network& desired, Target target, Fields applied, std::stop_token stop) {
     reserve({sessionAdapter_.binding.index, desired.endpoint.ip}, true, stop);
     renewPin(true);
-    connection_.send(networkCommand(desired), stop);
+    if (stop.stop_requested()) throw Cancelled{};
     if (!previous_) previous_ = before.network;
     pendingBoard_ = before;
     pending_ = desired;
+    pendingTarget_ = std::move(target);
+    networkUncertain_ = true;
+    restartRequested_ = false;
+    pendingEvent();
+    try { connection_.send(networkCommand(desired), stop); }
+    catch (const Failure& error) {
+        throw Failure{L"网络写入结果待确认：" + side(error.message, false) +
+                      L" / Network write result is uncertain: " + side(error.message, true)};
+    }
+    networkUncertain_ = false;
     pendingEvent(applied);
     pause(stop, 800ms);
 }
 
+Info Session::readRestoredMac(const Info& before, std::stop_token stop, bool reconnect) {
+    auto read = [&] {
+        auto current = connection_.info(stop);
+        auto expected = before.network;
+        expected.mac = current.network.mac;
+        if (!matchesBoard(before, current, expected.mac) || !parseMac(formatHex(expected.mac)) ||
+            current.network != expected || current.boot != before.boot ||
+            current.range != before.range || current.divider != before.divider)
+            throw Failure{identityMismatch};
+        return current;
+    };
+    try {
+        const auto current = read();
+        if (!reconnect && !connection_.echo(stop))
+            throw Failure{L"恢复 MAC 后协议回显不符 / Protocol echo mismatch after restoring MAC"};
+        return current;
+    } catch (const Failure& error) {
+        if (!reconnect || error.message == identityMismatch) throw;
+        // A MAC change can close TCP. Only the independent source IP may be reopened unpinned.
+        pause(stop, 500ms);
+        auto source = active_;
+        source.expectedMac.reset();
+        open(source, stop);
+        const auto current = read();
+        if (!connection_.echo(stop))
+            throw Failure{L"恢复 MAC 后协议回显不符 / Protocol echo mismatch after restoring MAC"};
+        return current;
+    }
+}
+
+void Session::confirmMac(const Info& before, const Info& current) {
+    unverifiedMac_.reset();
+    active_.expectedMac = current.network.mac;
+    previous_ = before.network;
+    pendingBoard_ = current;
+    pending_ = current.network;
+    pendingTarget_ = networkTarget(current.network);
+    pendingEvent(flag(Field::mac));
+}
 void Session::restore(Fields fields, std::stop_token stop) {
     if (!fields || (fields & ~127u)) { state(Phase::ready, connected); return; }
     std::wstring doneZh, doneEn, step = L"回读当前配置 / Read current settings";
+    bool mayHaveWritten = false;
+    Fields completedAdc{};
     auto completed = [&](const wchar_t* zh, const wchar_t* en) {
         if (!doneZh.empty()) { doneZh += L"、"; doneEn += L", "; }
         doneZh += zh;
         doneEn += en;
+        mayHaveWritten = false;
+    };
+    const auto details = [&](const std::wstring& reason) {
+        const auto zh = doneZh.empty() ? L"无" : doneZh;
+        const auto en = doneEn.empty() ? L"none" : doneEn;
+        return L"已完成 " + zh + L"；" + side(step, false) + L"失败：" + side(reason, false) +
+               (mayHaveWritten ? L"；本步骤结果待确认，后续步骤未执行" : L"；后续步骤未执行") +
+               L" / Completed " + en + L"; " + side(step, true) + L" failed: " + side(reason, true) +
+               (mayHaveWritten ? L"; this step is unverified, later steps were not run" : L"; later steps were not run");
     };
     try {
         const auto before = readTarget(active_, stop);
         auto current = before;
-        if (fields & networkFields) {
-            const auto desired = restoredNetwork(before.network, fields);
-            step = L"检查网络设置 / Validate network settings";
-            if (!validNetwork(desired, true))
-                throw Failure{L"网络参数无效 / Invalid network settings"};
-            try { checkDestination(before, desired, stop); }
-            catch (const Failure& error) { state(Phase::ready, error.message); return; }
+        if (has(fields, Field::mac) && (active_.endpoint.ip == factoryIp || active_.directed)) {
+            state(Phase::ready, macRequiresUnique);
+            return;
         }
+        auto planned = restoredNetwork(before.network, fields);
+        std::optional<Target> preflight;
+        if (planned != before.network) {
+            step = L"检查网络设置 / Validate network settings";
+            if (!validNetwork(planned, true))
+                throw Failure{L"网络参数无效 / Invalid network settings"};
+            try { preflight = checkDestination(before, planned, stop); }
+            catch (const Failure& error) { state(Phase::ready, details(error.message)); return; }
+        }
+        const auto adc = [&](Field field, bool range, std::uint16_t value) {
+            mayHaveWritten = true;
+            auto readback = connection_.applyAdc(range, value, stop);
+            if (!matchesBoard(before, readback, current.network.mac) || readback.boot != before.boot ||
+                readback.network.endpoint != active_.endpoint)
+                throw Failure{identityMismatch};
+            current = readback;
+            completedAdc |= flag(field);
+            snapshot(current, flag(field));
+        };
         if (has(fields, Field::range)) {
             step = L"恢复输入量程 / Restore input range";
-            current = connection_.applyAdc(true, 2, stop);
-            snapshot(current, flag(Field::range));
+            adc(Field::range, true, 2);
             completed(L"量程", L"range");
         }
         if (has(fields, Field::rate)) {
             step = L"恢复采样率 / Restore sample rate";
-            current = connection_.applyAdc(false, 650, stop);
-            snapshot(current, flag(Field::rate));
+            adc(Field::rate, false, 650);
             completed(L"采样率", L"sample rate");
         }
         if (has(fields, Field::mac)) {
             step = L"恢复设备预存 MAC / Restore stored MAC";
+            if (stop.stop_requested()) throw Cancelled{};
+            const auto beforeMac = current;
+            unverifiedMac_ = beforeMac;
+            pendingAdc_ = completedAdc;
+            mayHaveWritten = true;
             connection_.send(command(0xa3a1, Bytes{0x12, 0x34, 0x01, 0x1f}), stop);
             pause(stop, 800ms);
-            try {
-                current = connection_.info(stop);
-            } catch (const Failure&) {
-                // The stored MAC is unknown if a directed socket dropped before giving a readback.
-                if (active_.directed) throw;
-                // Some cards drop the old TCP session when their active MAC changes.
-                pause(stop, 500ms);
-                open(active_, stop);
-                current = connection_.info(stop);
-            }
-            auto expected = before.network;
-            expected.mac = current.network.mac;
-            if (!matchesBoard(before, current, expected.mac) || !parseMac(formatHex(expected.mac)) ||
-                current.network != expected || current.boot != before.boot)
-                throw Failure{L"恢复 MAC 后回读不符 / Invalid readback after restoring MAC"};
-            if (current.network.mac != before.network.mac) {
-                active_.expectedMac = current.network.mac;
-                if (active_.directed) {
-                    open(active_, stop);
-                    current = readTarget(active_, stop);
-                }
-            }
-            previous_ = before.network;
-            pendingBoard_ = current;
-            pending_ = current.network;
-            pendingAdc_ = fields & ~networkFields;
-            pendingEvent(flag(Field::mac));
+            current = readRestoredMac(beforeMac, stop, true);
+            confirmMac(beforeMac, current);
+            pendingAdc_ = completedAdc;
             snapshot(current, flag(Field::mac));
             completed(L"MAC", L"MAC");
         }
-        // ADC readbacks can refresh other fields. Build the wire frame from the latest device values.
+        // Use the latest verified values for every unselected field.
         const auto desired = restoredNetwork(current.network, fields);
         if (desired != current.network) {
+            step = L"复核网络设置 / Recheck network settings";
+            if (!validNetwork(desired, true))
+                throw Failure{L"网络参数无效 / Invalid network settings"};
+            if (!preflight || desired != planned)
+                preflight = checkDestination(current, desired, stop);
             step = L"写入网络参数 / Write network settings";
-            stageNetwork(current, desired, fields & networkFields, stop);
+            pendingAdc_ = completedAdc;
+            try {
+                stageNetwork(current, desired, std::move(*preflight), fields & networkFields, stop);
+            } catch (...) {
+                mayHaveWritten = pending_ && *pending_ == desired;
+                throw;
+            }
+            completed(L"网络参数已发送", L"network settings sent");
         }
         if (pending_) {
-            pendingAdc_ = fields & ~networkFields;
+            pendingAdc_ = completedAdc;
             snapshot(current, fields);
             const bool offLink = desired.gateway && ((desired.gateway ^ desired.endpoint.ip) & desired.mask);
-            state(Phase::restartPending, offLink ?
-                L"等待重启，网关与 IP 不同网段 / Restart required; gateway is outside the IP subnet" : restartPending);
+            state(Phase::restartPending, pendingStatus(offLink));
         } else {
             snapshot(current, fields);
             state(Phase::ready, L"所选设置已恢复 / Selected settings restored");
         }
     } catch (const Failure& error) {
-        if (doneZh.empty()) { doneZh = L"无"; doneEn = L"none"; }
-        throw Failure{L"已完成 " + doneZh + L"；" + side(step, false) + L"失败：" + side(error.message, false) +
-                      L" / Completed " + doneEn + L"; " + side(step, true) + L" failed: " + side(error.message, true)};
+        throw Failure{details(error.message)};
+    } catch (const Cancelled&) {
+        throw Failure{details(L"已取消 / Cancelled")};
     }
 }
 }

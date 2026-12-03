@@ -494,7 +494,7 @@ MacCandidates NativeCapture::scan(Binding binding, Ip target, std::stop_token st
     }
 }
 
-void NeighborPin::check(Binding binding, Ip target, DWORD owner) {
+void NeighborPin::check(Binding binding, Ip target, DWORD owner, bool owned) {
     if (!binding.index || !binding.source || !validDeviceIp(target) ||
         protectedAddress(target) || externalConnection(target, owner))
         throw Failure{L"目标是系统地址或正被其他程序使用 / Target is a system address or in use by another application"};
@@ -511,7 +511,7 @@ void NeighborPin::check(Binding binding, Ip target, DWORD owner) {
         throw Failure{L"目标与所选源地址不在同一二层网络 / Target is not on-link for the selected source"};
     auto saved = rowFor(binding.index, target);
     const auto found = GetIpNetEntry2(&saved);
-    if (found == NO_ERROR && saved.State == NlnsPermanent)
+    if (found == NO_ERROR && saved.State == NlnsPermanent && !owned)
         throw Failure{L"目标已有静态邻居映射 / Target already has a static neighbor entry"};
     if (found && !noEntry(found))
         throw Failure{L"无法检查目标邻居映射 / Cannot inspect target neighbor entry"};
