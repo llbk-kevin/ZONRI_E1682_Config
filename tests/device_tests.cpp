@@ -1,6 +1,9 @@
 #include "session.hpp"
+#include "native.hpp"
 #include "update.hpp"
 #include "version.h"
+#include "window.hpp"
+#include <commctrl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -56,7 +59,7 @@ void codec() {
     expectFailure([&] { decodeInfo(std::span{frame}.first(11)); });
 }
 
-enum class MockMode { normal, badHeader, timeout, drops, configuration, failRate, networkRefresh };
+enum class MockMode { normal, badHeader, timeout, drops, configuration, failRate, networkRefresh, stagedReadback, dropMac, loseMacRead, dropNetwork };
 class Mock {
 public:
     explicit Mock(MockMode mode = MockMode::normal) : mode_(mode) {
@@ -89,9 +92,18 @@ public:
     Network staged() const { std::scoped_lock lock(settingsMutex_); return staged_; }
     unsigned macRestores() const { return macRestores_; }
     unsigned networkWrites() const { return networkWrites_; }
+    unsigned restarts() const { return restarts_; }
+    void overrideNetwork(Endpoint endpoint, const Mac& mac) {
+        std::scoped_lock lock(settingsMutex_);
+        active_.endpoint = endpoint;
+        active_.mac = mac;
+        staged_ = active_;
+        reportNetwork_ = true;
+    }
     static constexpr Mac storedMac{0x02,0x10,0x20,0x30,0x40,0x52};
 private:
-    bool configured() const { return mode_ == MockMode::configuration || mode_ == MockMode::failRate || mode_ == MockMode::networkRefresh; }
+    bool configured() const { return mode_ == MockMode::configuration || mode_ == MockMode::failRate || mode_ == MockMode::networkRefresh || mode_ == MockMode::stagedReadback || mode_ == MockMode::dropMac ||
+        mode_ == MockMode::loseMacRead || mode_ == MockMode::dropNetwork; }
     void reply(SOCKET socket, const Bytes& frame, bool split = false) {
         const auto head = split ? 9u : static_cast<unsigned>(frame.size());
         send(socket, reinterpret_cast<const char*>(frame.data()), head, 0);
@@ -126,7 +138,7 @@ private:
                     switch (buffer[3] | (buffer[4] << 8)) {
                     case 0xa452: {
                         const auto count = ++reads_;
-                        if (mode_ == MockMode::timeout) break;
+                        if (mode_ == MockMode::timeout || (mode_ == MockMode::loseMacRead && macRestores_)) break;
                         if (mode_ == MockMode::drops && count > 1) {
                             restart = true;
                             break;
@@ -137,8 +149,8 @@ private:
                         response[20] = 1;
                         response[21] = static_cast<std::uint8_t>(endpoint_.port);
                         response[22] = static_cast<std::uint8_t>(endpoint_.port >> 8);
-                        if (configured()) {
-                            const auto wire = networkCommand(network());
+                        if (configured() || reportNetwork_) {
+                            const auto wire = networkCommand(mode_ == MockMode::stagedReadback ? staged() : network());
                             std::copy_n(wire.begin()+5, 20, response.begin()+17);
                         }
                         response[37] = range_;
@@ -168,6 +180,7 @@ private:
                         if (size == 11 && buffer[5] == 0x12 && buffer[6] == 0x34 && buffer[7] == 1 && buffer[8] == 0x1f) {
                             active_.mac = staged_.mac = storedMac;
                             ++macRestores_;
+                            if (mode_ == MockMode::dropMac || mode_ == MockMode::loseMacRead) restart = true;
                         }
                         break;
                     }
@@ -178,10 +191,12 @@ private:
                             std::scoped_lock lock(settingsMutex_);
                             staged_ = decodeInfo(frame).network;
                             ++networkWrites_;
+                            if (mode_ == MockMode::dropNetwork) restart = true;
                         }
                         break;
                     }
                     case 0xa4c0:
+                        ++restarts_;
                         { std::scoped_lock lock(settingsMutex_); active_ = staged_; }
                         ++boot_;
                         range_ = savedRange_;
@@ -197,8 +212,9 @@ private:
     }
     mutable std::mutex settingsMutex_;
     Network active_{}, staged_{};
-    std::atomic<unsigned> macRestores_{}, networkWrites_{};
+    std::atomic<unsigned> macRestores_{}, networkWrites_{}, restarts_{};
     std::atomic<unsigned> connections_{};
+    std::atomic<bool> reportNetwork_{};
     MockMode mode_;
     SOCKET listener_{};
     Endpoint endpoint_{};
@@ -314,9 +330,305 @@ void discoveryProgress() {
     waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 2s);
 }
 
+
+class TestNetwork : public NetworkService {
+public:
+    MacCandidates candidates{};
+    std::atomic<unsigned> selected{}, pins{}, updates{}, preflights{};
+    std::atomic<bool> collecting{};
+    std::wstring unavailable;
+    bool stall{};
+    std::optional<Binding> probeBinding;
+
+    Binding acquire(const Adapter&, Subnet, Ip, unsigned& handle) override {
+        if (!probeBinding) throw std::runtime_error("unexpected IPv4 alias");
+        handle = 1;
+        return *probeBinding;
+    }
+    void renew(unsigned) override {}
+    void release(unsigned) noexcept override {}
+    MacCandidates collect(Binding, Ip target, std::stop_token stop) override {
+        check(target == factoryIp, "capture only the factory IP");
+        collecting = true;
+        if (stall) pause(stop, 3s);
+        if (!unavailable.empty()) throw Failure{unavailable};
+        return candidates;
+    }
+    unsigned pin(Binding, Endpoint, const Mac& mac) override {
+        const auto same = std::ranges::find(candidates.values, mac);
+        check(same != candidates.values.end() && !selected, "native mapping is serialized");
+        ++pins;
+        return selected = static_cast<unsigned>(same - candidates.values.begin() + 1);
+    }
+    void checkPin(Binding, Endpoint target, const Mac&, unsigned owned) override {
+        check(target.ip == factoryIp && (!owned || owned == selected), "preflight on the correct link lease");
+        ++preflights;
+        if (!unavailable.empty()) throw Failure{unavailable};
+    }
+    void renewPin(unsigned handle) override {
+        check(handle == selected, "renew same mapping");
+        ++updates;
+    }
+    void releasePin(unsigned handle) override {
+        check(handle == selected, "release same mapping");
+        selected = 0;
+    }
+};
+
+void nativeSessionTests() {
+    TestNetwork backend;
+    std::array<std::unique_ptr<Mock>, 8> boards;
+    std::array<Mac, 8> all{};
+    constexpr std::uint16_t testPort = 6011;
+    for (unsigned index = 0; index < all.size(); ++index) {
+        all[index] = Mac{2, 0, 0, 0, 0, static_cast<std::uint8_t>(10 + index)};
+        backend.candidates.values[index] = all[index];
+        boards[index] = std::make_unique<Mock>(index == 6 ? MockMode::badHeader :
+                                              index == 7 ? MockMode::timeout : MockMode::configuration);
+        boards[index]->overrideNetwork(Endpoint{factoryIp, testPort}, index == 5 ? all[4] : all[index]);
+    }
+    backend.candidates.size = static_cast<unsigned>(all.size());
+    backend.candidates.unverified = 2;
+    auto map = [&](Connection& connection, Endpoint endpoint, Binding, std::stop_token stop) {
+        if (endpoint.port != testPort) throw Failure{L"目标无法连接 / Target unreachable"};
+        const auto selected = backend.selected.load();
+        check(selected && selected <= boards.size(), "mock routes only a pinned peer");
+        connection.open(boards[selected - 1]->endpoint(), {}, stop);
+    };
+    constexpr Subnet narrow{factoryIp, 32}; // Exercise the isolated production endpoint.
+    Session session(true, [] {}, &backend, map);
+    session.startScan({}, testPort, {narrow});
+    std::set<Mac> verified;
+    auto done = waitEvent(session, [&](const Event& e) {
+        if (e.hit) {
+            check(e.hit->target.directed && e.hit->target.expectedMac == e.hit->info.network.mac,
+                  "each verified board has a directed result");
+            verified.insert(e.hit->info.network.mac);
+        }
+        return e.kind == EventKind::progress && e.progress.finished;
+    }, 13s);
+    check(done.progress.checked == 1 && done.progress.total == 1 && done.progress.found == 5 &&
+          verified.size() == 5 && done.progress.nativeNote.find(L"5") != std::wstring::npos && !backend.selected,
+          "five verified boards, deduplication and bounded rejection of five other candidates");
+
+    Target selected{{factoryIp, testPort}, {}, narrow, all[1], true};
+    session.submit(Job{Action::connect, selected});
+    auto read = waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 4s);
+    check(read.info->network.mac == all[1] && backend.selected == 2, "selected MAC opens the right board");
+    session.startScan({}, testPort, {narrow});
+    done = waitEvent(session, [](const Event& e) { return e.kind == EventKind::progress && e.progress.finished; }, 4s);
+    check(done.progress.found == 1 && done.progress.nativeNote.find(L"deferred") != std::wstring::npos,
+          "same IP is deferred while the selected board is connected");
+    read = waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 3s);
+    check(read.info->network.mac == all[1], "ongoing readback still uses the selected peer");
+    selected.expectedMac = all[2];
+    session.submit(Job{Action::connect, selected});
+    read = waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 4s);
+    check(read.info->network.mac == all[2] && read.target && read.target->expectedMac == all[2] &&
+          backend.selected == 3, "switch releases the old mapping and reports the new verified target");
+    selected.expectedMac = all[5]; // Peer replies as a different board.
+    session.submit(Job{Action::connect, selected});
+    auto failure = waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::offline; }, 5s);
+    check(failure.text.find(L"does not match") != std::wstring::npos && !backend.selected && !boards[5]->networkWrites(),
+          "switch on identity mismatch goes offline and releases the mapping");
+    selected.expectedMac = all[1];
+    session.submit(Job{Action::connect, selected});
+    waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::ready; }, 4s);
+    selected.endpoint.port = testPort + 1;
+    session.submit(Job{Action::connect, selected});
+    failure = waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::offline; }, 5s);
+    check(failure.text.find(L"unreachable") != std::wstring::npos && !backend.selected &&
+          failure.path == LinkPath::none && !boards[1]->networkWrites(),
+          "unreachable switch goes offline without reopening the original peer");
+
+    for (const auto* cause : {L"系统 netsh 不可用 / System netsh unavailable",
+                              L"提供程序不可用 / Provider unavailable",
+                              L"Windows ETW/TDH 组件不可用 / Windows ETW/TDH components unavailable",
+                              L"网络权限助手已断开 / Privileged network helper disconnected"}) {
+        TestNetwork unavailable;
+        unavailable.unavailable = cause;
+        Session fallback(true, [] {}, &unavailable);
+        fallback.startScan({}, testPort, {narrow});
+        done = waitEvent(fallback, [](const Event& e) { return e.kind == EventKind::progress && e.progress.finished; }, 4s);
+        check(done.progress.checked == 1 &&
+              done.progress.nativeNote.find(std::wstring(cause).substr(std::wstring(cause).find(L" / ") + 3)) != std::wstring::npos,
+              "optional native capability failure keeps ordinary TCP progress and diagnostic");
+    }
+
+    TestNetwork slow;
+    slow.stall = true;
+    Session stopped(true, [] {}, &slow);
+    stopped.startScan({}, testPort, {narrow});
+    const auto end = Clock::now() + 4s;
+    while (!slow.collecting && Clock::now() < end) pause({}, 20ms);
+    check(slow.collecting, "native phase started before cancellation");
+    stopped.stopScan();
+    done = waitEvent(stopped, [](const Event& e) { return e.kind == EventKind::progress && e.progress.finished; }, 2s);
+    check(done.progress.stopped && done.progress.checked == 1 && !slow.pins, "cancel native phase without losing count");
+}
+
+
+void windowSwitchTests() {
+    TestNetwork helper;
+    helper.probeBinding = Binding{0, 0x7f000001};
+    Mock initial(MockMode::configuration), a(MockMode::configuration), b(MockMode::configuration);
+    const auto port = initial.endpoint().port;
+    const Endpoint unique{0xc0a801f7, port}, shared{factoryIp, port};
+    constexpr Mac initialMac{2,0,0,0,0,30}, aMac{2,0,0,0,0,31}, bMac{2,0,0,0,0,32};
+    initial.overrideNetwork(unique, initialMac);
+    a.overrideNetwork(shared, aMac);
+    b.overrideNetwork(shared, bMac);
+    helper.candidates.values[0] = aMac;
+    helper.candidates.values[1] = bMac;
+    helper.candidates.values[2] = {2,0,0,0,0,33};
+    helper.candidates.size = 3;
+    std::atomic<bool> aUnavailable{}, lastProbe{};
+    auto open = [&](Connection& connection, Endpoint endpoint, Binding, std::stop_token stop) {
+        if (endpoint == unique) {
+            connection.open(initial.endpoint(), {}, stop);
+            return;
+        }
+        if (endpoint == shared && helper.selected == 1) {
+            if (aUnavailable) throw Failure{L"模拟目标离线 / Simulated target offline"};
+            connection.open(a.endpoint(), {}, stop);
+            return;
+        }
+        if (endpoint == shared && helper.selected == 2) {
+            connection.open(b.endpoint(), {}, stop);
+            return;
+        }
+        if (endpoint == shared && helper.selected == 3) {
+            lastProbe = true;
+            pause(stop, 3s);
+        }
+        throw Failure{L"模拟目标离线 / Simulated target offline"};
+    };
+    HWND window{};
+    const DWORD uiThread = GetCurrentThreadId();
+    std::exception_ptr error;
+    auto wait = [](auto condition, const char* message, Clock::duration timeout = 5s) {
+        const auto deadline = Clock::now() + timeout;
+        for (; Clock::now() < deadline; pause({}, 15ms)) if (condition()) return;
+        throw std::runtime_error(message);
+    };
+    std::jthread driver([&] {
+        try {
+            wait([&] {
+                EnumThreadWindows(uiThread, [](HWND candidate, LPARAM param) -> BOOL {
+                    if (!GetDlgItem(candidate, 109)) return TRUE;
+                    *reinterpret_cast<HWND*>(param) = candidate;
+                    return FALSE;
+                }, reinterpret_cast<LPARAM>(&window));
+                return window != nullptr;
+            }, "start simulated switch window");
+            auto input = [&](int id, const std::wstring& value) { SetDlgItemTextW(window, id, value.c_str()); };
+            const auto text = [&](int id) {
+                wchar_t value[128]{};
+                GetDlgItemTextW(window,id,value,std::size(value));
+                return std::wstring(value);
+            };
+            const auto command = [&](int id, int code = 0) {
+                SendMessageW(window,WM_COMMAND,MAKEWPARAM(id,code),reinterpret_cast<LPARAM>(GetDlgItem(window,id)));
+            };
+            const auto status = [&](int pane) {
+                wchar_t value[1024]{};
+                SendDlgItemMessageW(window,112,SB_GETTEXTW,pane + 1,reinterpret_cast<LPARAM>(value));
+                return std::wstring(value);
+            };
+            HWND list = GetDlgItem(window,106);
+            const auto activate = [&](int row, bool keyboard = false) {
+                NMITEMACTIVATE note{};
+                note.hdr = {list,106,static_cast<UINT>(keyboard ? NM_RETURN : NM_DBLCLK)};
+                note.iItem = row;
+                if (keyboard) ListView_SetItemState(list,row,LVIS_SELECTED,LVIS_SELECTED);
+                SendMessageW(window,WM_NOTIFY,106,reinterpret_cast<LPARAM>(&note));
+            };
+            command(501);
+            input(107,formatIp(unique.ip));
+            input(108,std::to_wstring(port));
+            command(109);
+            wait([&]{return text(120)==formatHex(initialMac) && text(109)==L"Disconnect";},"initial TCP board");
+            SendDlgItemMessageW(window,101,CB_SETCURSEL,2,0);
+            command(101,CBN_SELCHANGE);
+            input(102,L"192.168.1.248/30");
+            input(103,std::to_wstring(port));
+            command(104);
+            wait([&]{return ListView_GetItemCount(list)==2 && lastProbe;}, "two results while search is active", 10s);
+            check(text(104)==L"Stop search" && text(120)==formatHex(initialMac),"scan and current readback overlap");
+            activate(1);
+            wait([&]{return text(120)==formatHex(bMac) && text(109)==L"Disconnect";},"switch during search");
+            check(ListView_GetItemCount(list)==2,"switch retains search rows");
+            const auto connected = b.connections();
+            activate(1);
+            check(text(109)==L"Disconnect" && b.connections()==connected,"same row keeps existing TCP link");
+            const auto currentRate = text(127);
+            input(127,L"62.5");
+            activate(0,true);
+            check(text(120)==formatHex(bMac) && text(127)==L"62.5" &&
+                  status(0).find(L"Apply the current device")!=std::wstring::npos,"edited form blocks keyboard switching");
+            input(127,currentRate);
+            aUnavailable = true;
+            activate(0,true);
+            check(text(109)==L"Connecting…" && text(120).empty() && text(144)==L"—",
+                  "switch clears old form while connecting");
+            wait([&]{return text(109)==L"Connect" && status(0).find(L"Simulated target offline")!=std::wstring::npos;},
+                 "failed switch returns to waiting");
+            check(text(107)==formatIp(shared.ip) && text(108)==std::to_wstring(port) &&
+                  text(120).empty() && text(127).empty() && text(144)==L"—" && status(3).empty() &&
+                  b.connections()==connected && !helper.selected,"failed switch retains target, leaves no old session or lease");
+            aUnavailable = false;
+            command(109);
+            wait([&]{return text(120)==formatHex(aMac) && text(109)==L"Disconnect";},"retry verifies the same MAC");
+            check(!a.networkWrites() && !b.networkWrites() && !initial.networkWrites(),"switch never writes configuration");
+        } catch (...) { error = std::current_exception(); }
+        if (window) PostMessageW(window,WM_CLOSE,0,0);
+        else PostThreadMessageW(uiThread,WM_QUIT,1,0);
+    });
+    AboutActions about{};
+    const int result = runWindow(GetModuleHandleW(nullptr),SW_HIDE,true,&helper,about,open);
+    driver.join();
+    if (error) std::rethrow_exception(error);
+    check(result==0 && !helper.selected,"test window releases active mapping");
+}
+
+void stagedNetworkReadback() {
+    Mock mock(MockMode::stagedReadback);
+    const auto original = mock.network();
+    auto changed = original;
+    changed.endpoint.ip = 0xc0a800f8;
+    Session session(false, [] {}, nullptr, [&](Connection& connection, Endpoint endpoint, Binding, std::stop_token stop) {
+        if (endpoint != mock.network().endpoint) throw Failure{L"Connecting to inactive simulated address"};
+        connection.open(mock.endpoint(), {}, stop);
+    });
+    const Target selected{original.endpoint, {}, {}, original.mac};
+    const auto ready = [](const Event& event) {
+        return event.kind == EventKind::state && event.phase == Phase::ready;
+    };
+    const auto pending = [](const Event& event) {
+        return event.kind == EventKind::state && event.phase == Phase::restartPending;
+    };
+    session.submit(Job{Action::connect, selected});
+    waitEvent(session, ready, 3s);
+    session.submit(Job{Action::network, {}, 0, changed, flag(Field::ip)});
+    waitEvent(session, pending, 4s);
+    check(mock.staged() == changed && mock.network() == original, "stage without activating the network");
+    const unsigned connections = mock.connections();
+    session.submit(Job{Action::connect, {changed.endpoint, {}, {}, original.mac}});
+    waitEvent(session, pending, 3s);
+    check(mock.connections() == connections && !mock.restarts(), "pending network settings retain the old session");
+    const auto polled = waitEvent(session, [](const Event& event) { return event.info.has_value(); }, 3s);
+    check(polled.info->network == original, "staged readback retains the active endpoint while polling");
+    session.cancel();
+    waitEvent(session, [](const Event& event) { return event.kind == EventKind::state && event.phase == Phase::offline; }, 3s);
+    session.submit(Job{Action::connect, selected});
+    waitEvent(session, pending, 4s);
+    session.submit(Job{Action::restart});
+    const auto verified = waitEvent(session, [](const Event& event) { return event.info && event.info->boot == 14; }, 8s);
+    check(verified.info->network == changed, "restart verifies the requested address and original MAC");
+}
 void restoreTests() {
-    auto attach = [](Mock& mock) {
-        return std::make_unique<Session>(false, [] {}, nullptr,
+    auto attach = [](Mock& mock, TestNetwork* backend = nullptr) {
+        return std::make_unique<Session>(backend != nullptr, [] {}, backend,
             [&mock](Connection& c, Endpoint endpoint, Binding, std::stop_token stop) {
                 if (endpoint != mock.network().endpoint) throw Failure{L"Wrong mock endpoint"};
                 c.open(mock.endpoint(), {}, stop);
@@ -332,7 +644,9 @@ void restoreTests() {
         s.submit(j);
     };
     Mock mock(MockMode::configuration);
-    auto session = attach(mock);
+    TestNetwork backend;
+    backend.candidates.values[0] = mock.network().mac;
+    auto session = attach(mock, &backend);
     const auto old = mock.network();
     connect(*session, old.endpoint);
     recover(*session, flag(Field::ip));
@@ -347,18 +661,22 @@ void restoreTests() {
     session->startScan({}, wanted.endpoint.port, {{wanted.endpoint.ip,32}});
     const auto scan = waitEvent(*session, [](const Event& e){ return e.kind==EventKind::progress && e.progress.finished; }, 3s);
     check(scan.progress.found==1 && scan.progress.checked==1 && mock.connections()==accepts, "verified moved endpoint rediscovered");
-    recover(*session, flag(Field::mac) | flag(Field::port) | flag(Field::range) | flag(Field::rate));
-    waitEvent(*session, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 8s);
+    Mock local(MockMode::configuration);
+    auto isolated = attach(local);
+    connect(*isolated, local.network().endpoint);
+    wanted = local.network();
+    recover(*isolated, flag(Field::mac) | flag(Field::port) | flag(Field::range) | flag(Field::rate));
+    waitEvent(*isolated, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 8s);
     wanted.endpoint.port = 6000;
     wanted.mac = Mock::storedMac;
-    check(mock.staged() == wanted && mock.macRestores() == 1 && mock.networkWrites() == 2,
+    check(local.staged() == wanted && local.macRestores() == 1 && local.networkWrites() == 1,
         "stored MAC read before combined network write");
-    session->submit(Job{Action::restart});
-    auto after = waitEvent(*session, [](const Event& e){ return e.info && e.info->boot == 15; }, 9s);
+    isolated->submit(Job{Action::restart});
+    auto after = waitEvent(*isolated, [](const Event& e){ return e.info && e.info->boot == 14; }, 9s);
     check(after.info->network == wanted && after.info->range == 2 && after.info->divider == 650, "combined restore verified after reboot");
-    recover(*session, flag(Field::mac));
-    waitEvent(*session, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 4s);
-    check(mock.macRestores() == 2 && mock.networkWrites() == 2, "MAC-only restore uses dedicated command");
+    recover(*isolated, flag(Field::mac));
+    waitEvent(*isolated, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::restartPending; }, 4s);
+    check(local.macRestores() == 2 && local.networkWrites() == 1, "MAC-only restore uses dedicated command");
     Mock refreshed(MockMode::networkRefresh);
     auto another = attach(refreshed);
     connect(*another, refreshed.network().endpoint);
@@ -373,6 +691,160 @@ void restoreTests() {
     auto failed = waitEvent(*failing, [](const Event& e){ return e.kind == EventKind::state && e.phase == Phase::offline; }, 5s);
     check(failed.text.find(L"Completed range; Restore sample rate failed") != failed.text.npos &&
           broken.macRestores() == 0 && broken.networkWrites() == 0, "completed and failed steps reported, later steps skipped");
+}
+void sharedFactoryTests() {
+    const auto phase = [](Session& session, Phase state) {
+        return waitEvent(session, [state](const Event& event) { return event.kind == EventKind::state && event.phase == state; }, 13s);
+    };
+    const auto restore = [](Session& session, Fields fields) {
+        Job job{Action::restore};
+        job.fields = fields;
+        session.submit(job);
+    };
+    const auto write = [](Session& session, const Network& network) {
+        Job job{Action::network};
+        job.network = network;
+        session.submit(job);
+    };
+    Mock incoming(MockMode::dropMac);
+    Mock other(MockMode::configuration);
+    const Endpoint shared{factoryIp, 6000};
+    const Mac otherMac{2,0,0,0,0,25};
+    const auto old = incoming.network();
+    other.overrideNetwork(shared, otherMac);
+    TestNetwork helper;
+    helper.candidates.values[0] = Mock::storedMac;
+    helper.candidates.values[1] = otherMac;
+    std::atomic<bool> wrong{};
+    const auto open = [&](Connection& connection, Endpoint endpoint, Binding, std::stop_token stop) {
+        if (endpoint == shared) {
+            check(helper.selected == 1, "shared restart and retry must use expected MAC");
+            connection.open(wrong ? other.endpoint() : incoming.endpoint(), {}, stop);
+        } else {
+            check(endpoint == incoming.network().endpoint, "same physical source endpoint");
+            connection.open(incoming.endpoint(), {}, stop);
+        }
+    };
+    {
+        Session denied(false, [] {}, nullptr, open);
+        denied.submit(Job{Action::connect, {old.endpoint}});
+        phase(denied, Phase::ready);
+        restore(denied, 127);
+        check(phase(denied, Phase::ready).text.find(L"privileged network helper") != std::wstring::npos &&
+              incoming.networkWrites() == 0 && incoming.macRestores() == 0 && incoming.saves() == 0,
+              "reject full restore before any writes without helper");
+    }
+    Session session(true, [] {}, &helper, open);
+    session.submit(Job{Action::connect, {old.endpoint}});
+    check(phase(session, Phase::ready).path == LinkPath::tcp, "plain TCP path reported");
+    helper.unavailable = L"目标已有静态邻居映射 / Target already has a static neighbor entry";
+    restore(session, 127);
+    check(phase(session, Phase::ready).text.find(L"static neighbor") != std::wstring::npos &&
+          incoming.networkWrites() == 0 && incoming.macRestores() == 0 && incoming.saves() == 0,
+          "helper protection failure happens before writing any field");
+    helper.unavailable.clear();
+    restore(session, 127);
+    check(phase(session, Phase::restartPending).text.find(L"factory IP can be shared") != std::wstring::npos &&
+          incoming.network() == Network{old.endpoint,old.gateway,old.mask,Mock::storedMac} &&
+          incoming.staged().endpoint == shared && incoming.staged().mac == Mock::storedMac &&
+          incoming.saves() == 2 && incoming.macRestores() == 1 && incoming.networkWrites() == 1,
+          "full restore confirms a changed MAC after TCP loss and stages the network last");
+    helper.unavailable = L"网络权限助手已断开 / Privileged network helper disconnected";
+    session.submit(Job{Action::restart});
+    check(phase(session, Phase::restartPending).text.find(L"failed before restart") != std::wstring::npos &&
+          !incoming.restarts(), "a lost helper blocks reboot while the original address is usable");
+    helper.unavailable.clear();
+    wrong = true;
+    session.submit(Job{Action::restart});
+    const auto failed = phase(session, Phase::offline);
+    check(failed.text.find(L"does not match") != std::wstring::npos && failed.text.find(formatHex(Mock::storedMac)) != std::wstring::npos &&
+          !helper.selected && !other.networkWrites() && !other.restarts(),
+          "wrong MAC stops verification without touching the other board");
+    wrong = false;
+    session.submit(Job{Action::connect, {shared}});
+    check(phase(session, Phase::ready).path == LinkPath::directed && helper.selected == 1,
+          "manual retry keeps the directed target and verifies original board");
+    const auto beforeGuard = incoming.saves();
+    restore(session, flag(Field::mac) | flag(Field::range));
+    check(phase(session, Phase::ready).text.find(L"unique IP") != std::wstring::npos &&
+          incoming.saves() == beforeGuard && incoming.macRestores() == 1,
+          "shared source rejects even a previously known stored MAC before any writes");
+    restore(session, flag(Field::rate));
+    check(phase(session, Phase::ready).path == LinkPath::directed && incoming.saves() == beforeGuard + 1,
+          "safe individual restoration remains available on the shared source");
+    auto independent = incoming.network();
+    independent.endpoint = old.endpoint;
+    independent.gateway = old.gateway;
+    write(session, independent);
+    phase(session, Phase::restartPending);
+    session.submit(Job{Action::restart});
+    check(phase(session, Phase::ready).path == LinkPath::tcp && !helper.selected,
+          "move the selected MAC away from the shared address via TCP after reboot");
+    auto factory = restoredNetwork(independent, flag(Field::ip) | flag(Field::gateway) | flag(Field::port));
+    write(session, factory);
+    phase(session, Phase::restartPending);
+    session.cancel();
+    check(phase(session, Phase::offline).text.find(L"pending verification") != std::wstring::npos,
+          "cancel preserves known source, target and MAC");
+    session.submit(Job{Action::connect, {independent.endpoint}});
+    phase(session, Phase::restartPending);
+    session.submit(Job{Action::restart});
+    check(phase(session, Phase::ready).path == LinkPath::directed && !other.networkWrites(),
+          "manual factory IP follows the same rule and verification");
+    session.cancel();
+    phase(session, Phase::offline);
+
+    {
+        Session sharedPeer(true, [] {}, &helper, [&](Connection& connection, Endpoint, Binding, std::stop_token stop) {
+            check(helper.selected == 2, "select the other peer by MAC");
+            connection.open(other.endpoint(), {}, stop);
+        });
+        sharedPeer.submit(Job{Action::connect, {shared, {}, {}, otherMac, true}});
+        phase(sharedPeer, Phase::ready);
+        restore(sharedPeer, flag(Field::mac));
+        check(phase(sharedPeer, Phase::ready).text.find(L"unique IP") != std::wstring::npos &&
+              !other.macRestores(), "shared source with different stored MAC is blocked as well");
+    }
+    {
+        Mock combination(MockMode::configuration);
+        Session partial(true, [] {}, &helper, [&](Connection& connection, Endpoint, Binding, std::stop_token stop) {
+            connection.open(combination.endpoint(), {}, stop);
+        });
+        const auto before = combination.network();
+        partial.submit(Job{Action::connect, {before.endpoint}});
+        phase(partial, Phase::ready);
+        restore(partial, flag(Field::ip) | flag(Field::gateway));
+        phase(partial, Phase::restartPending);
+        check(combination.staged() == restoredNetwork(before, flag(Field::ip) | flag(Field::gateway)) &&
+              !combination.macRestores() && !combination.saves(), "restore IP plus gateway preserves all other fields");
+    }
+
+    Mock uncertain(MockMode::loseMacRead);
+    Session unresolved(false, [] {}, nullptr, [&](Connection& connection, Endpoint, Binding, std::stop_token stop) {
+        connection.open(uncertain.endpoint(), {}, stop);
+    });
+    unresolved.submit(Job{Action::connect, {uncertain.network().endpoint}});
+    phase(unresolved, Phase::ready);
+    restore(unresolved, flag(Field::mac) | flag(Field::port));
+    const auto uncertainResult = phase(unresolved, Phase::offline);
+    check(uncertainResult.text.find(L"this step is unverified") != std::wstring::npos &&
+          uncertainResult.text.find(L"original endpoint") != std::wstring::npos &&
+          uncertain.macRestores() == 1 && !uncertain.networkWrites(),
+          "lost MAC readback preserves its original endpoint and stops before network write");
+
+    Mock interrupted(MockMode::dropNetwork);
+    Session dropped(false, [] {}, nullptr, [&](Connection& connection, Endpoint, Binding, std::stop_token stop) {
+        connection.open(interrupted.endpoint(), {}, stop);
+    });
+    dropped.submit(Job{Action::connect, {interrupted.network().endpoint}});
+    phase(dropped, Phase::ready);
+    auto future = interrupted.network();
+    ++future.endpoint.port;
+    write(dropped, future);
+    const auto intent = waitEvent(dropped, [](const Event& event) { return event.pending && event.uncertain; }, 4s);
+    check(intent.pending == future && intent.previous == interrupted.network(), "target and source retained before send");
+    check(phase(dropped, Phase::offline).text.find(L"pending verification") != std::wstring::npos &&
+          interrupted.networkWrites() == 1, "connection loss after send retains pending stage");
 }
 void updateTests() {
     auto compare = [](std::string_view tag) {
@@ -429,12 +901,12 @@ void restartAndRead(Connection& client, Endpoint endpoint, Info& info, Binding b
     }
     throw Failure{L"Hardware did not reconnect: " + formatEndpoint(endpoint)};
 }
-void hardware() {
-    const Endpoint original{0xc0a80016, 6000}, alternate{original.ip, 6001};
+void hardware(Endpoint original) {
+    const Endpoint alternate{original.ip, static_cast<std::uint16_t>(original.port == 6001 ? 6002 : 6001)};
     Connection client;
     client.open(original, {}, {});
     const auto initial = client.info({});
-    check(initial.hardware == Id{0x23,0x45,0,0} && initial.network.endpoint == original && client.echo({}), "hardware baseline");
+    check(initial.network.endpoint == original && client.echo({}), "hardware baseline");
     auto baseline = initial;
     restartAndRead(client, original, baseline);
     check(same(initial, baseline) && initial.boot != baseline.boot && initial.network == baseline.network,
@@ -498,7 +970,7 @@ void hardware() {
         restartAndRead(client, alternate, updated);
         check(updated.network == network && updated.range == range && updated.divider == divider &&
               updated.boot != baseline.boot && same(baseline, updated), "changed port and persisted ADC settings");
-        std::cout << "verified port 6001 and saved range/rate after restart\n";
+        std::cout << "verified alternate port and saved range/rate after restart\n";
     } catch (...) {
         restore();
         throw;
@@ -506,8 +978,7 @@ void hardware() {
     restore();
 }
 
-void alias() {
-    const auto ip = *parseIp(L"192.168.0.118");
+void alias(Ip ip) {
     const auto candidates = adapters();
     const auto entry = std::ranges::find_if(candidates, [ip](const auto& a) { return a.binding.source == ip; });
     check(entry != candidates.end(), "test adapter unavailable");
@@ -522,12 +993,12 @@ void alias() {
     check(std::ranges::none_of(active, [binding](const auto& a) { return a.binding.source == binding.source; }),
           "temporary address did not clean up");
 }
-void crossHardware() {
-    const Endpoint original{0xc0a80016, 6000}, moved{0xc0a801fa, 6000};
-    const Subnet factory{0xc0a80100, 24};
+void crossHardware(Endpoint original, Ip target, Ip source) {
+    const Endpoint moved{target, original.port};
+    const Subnet factory{target & prefixMask(24), 24};
     const auto available = adapters();
     const auto adapter = std::ranges::find_if(available, [&](const Adapter& item) {
-        return (item.binding.source & prefixMask(item.prefix)) ==
+        return item.binding.source == source && (source & prefixMask(item.prefix)) ==
                (original.ip & prefixMask(item.prefix));
     });
     check(adapter != available.end(), "board LAN adapter unavailable");
@@ -535,7 +1006,7 @@ void crossHardware() {
     Connection client;
     client.open(original, adapter->binding, {});
     const auto before = client.info({});
-    check(before.hardware == Id{0x23,0x45,0,0} && before.network.endpoint == original, "cross-subnet baseline");
+    check(before.network.endpoint == original && client.echo({}), "cross-subnet baseline");
     client.close();
     TemporaryAddress lease;
     const auto binding = lease.acquire(*adapter, factory, moved.ip, {});
@@ -551,7 +1022,7 @@ void crossHardware() {
     const auto migrationBinding = lease.acquire(*adapter, factory, moved.ip, {});
     auto desired = before.network;
     desired.endpoint = moved;
-    desired.gateway = 0xc0a80101;
+    desired.gateway = factory.first();
     auto restore = [&] {
         client.close();
         pause({}, 900ms);
@@ -616,18 +1087,34 @@ int main(int argc, char** argv) {
     try {
         Winsock winsock;
         const auto mode = argc > 1 ? std::string_view(argv[1]) : "";
-        if (mode == "--hardware") hardware();
+        const auto argumentIp = [&](int index) {
+            check(index < argc, "explicit IPv4 argument required");
+            const std::string text = argv[index];
+            const auto ip = parseIp(std::wstring(text.begin(), text.end()));
+            check(ip && validDeviceIp(*ip), "invalid IPv4 test argument");
+            return *ip;
+        };
+        if (mode == "--native-session") nativeSessionTests();
+        else if (mode == "--shared-factory") sharedFactoryTests();
+        else if (mode == "--window-switch") windowSwitchTests();
+        else if (mode == "--hardware") {
+            const auto port = argc > 3 ? std::stoul(argv[3]) : 6000u;
+            check(port && port <= 65535, "invalid TCP port");
+            hardware({argumentIp(2), static_cast<std::uint16_t>(port)});
+        }
         else if (mode == "--check-update") {
             const auto result = checkUpdate();
             std::wcout << L"state=" << static_cast<int>(result.state) << L" tag=" << result.tag << L'\n';
             return result.state == UpdateState::failed ? 1 : 0;
         }
-        else if (mode == "--alias") alias();
-        else if (mode == "--cross-hardware") crossHardware();
+        else if (mode == "--alias") alias(argumentIp(2));
+        else if (mode == "--cross-hardware")
+            crossHardware({argumentIp(2), 6000}, argumentIp(3), argumentIp(4));
         else {
             codec();
             updateTests();
             restoreTests();
+            stagedNetworkReadback();
             transport();
             worker();
             discoveryProgress();

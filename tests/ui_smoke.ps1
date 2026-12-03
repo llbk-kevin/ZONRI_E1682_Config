@@ -1,5 +1,6 @@
 param(
-    [string]$DeviceIp = '192.168.0.22',
+    [Parameter(Mandatory=$true)]
+    [string]$DeviceIp,
     [string]$AlternateIp,
     [switch]$VerifyRangeRestore,
     [switch]$RequestElevation,
@@ -50,7 +51,7 @@ function Apply-Address([string]$Address) {
     Write-Output "Restarting at $Address"
     Click 122
     Wait-Until { (Text 107) -eq $Address } 'Manual target did not switch immediately'
-    Wait-Until { (Text 112) -match 'verified after restart' } 'Restart verification failed' 30
+    Wait-Until { (Status-Part 0) -match 'verified after restart' } 'Restart verification failed' 30
     Check-Cue $false
     if ((Text 116) -ne $Address -or (Text 108) -ne (Text 117)) { throw 'Form and connection endpoint differ' }
 }
@@ -73,13 +74,13 @@ try {
     if ((Text 104) -ne 'Stop search') { throw 'First result arrived after scan had finished' }
     Write-Output "Opening discovered endpoint"
     [E1682Smoke]::DoubleClickFirst($window)
-    Wait-Until { (Text 112) -eq 'Connected' } 'Double-click during search failed'
+    Wait-Until { (Status-Part 0) -eq 'Connected' } 'Double-click during search failed'
     if ((Text 109) -ne 'Disconnect') { throw 'Connection toggle did not switch to Disconnect' }
     if ((Text 107) -ne $DeviceIp -or (Text 108) -ne [string]$DevicePort) { throw 'Unexpected hardware target' }
     $originalValue = Text 116
     Field 116 'invalid'
     Click 122
-    Wait-Until { (Text 112) -match 'Check the IP' } 'Network validation error missing'
+    Wait-Until { (Status-Part 0) -match 'Check the IP' } 'Network validation error missing'
     Check-Cue $false
     Field 116 $originalValue
     $originalMac = Text 120
@@ -90,13 +91,13 @@ try {
     if ([E1682Smoke]::IsWindowEnabled([E1682Smoke]::GetDlgItem($window,122))) {throw 'Equivalent IP or MAC marked dirty'}
     $rateValue = Text 127
     if ($rateValue -notmatch '\.') { Field 127 ($rateValue + '.0') }
-    $reading = Text 114
+    $reading = Status-Part 1
     Field 127 '62.5'
     Click 500
     Wait-Until { (Text 109) -ne 'Connect' } 'Chinese menu selection failed'
     if ((Text 127) -ne '62.5') { throw 'Language switch overwrote edit' }
     Click 501
-    Wait-Until { ((Text 114) -ne $reading) -and ((Text 114) -match 'Last read') } 'Poll during search failed'
+    Wait-Until { ((Status-Part 1) -ne $reading) -and ((Status-Part 1) -match 'Last read') } 'Poll during search failed'
     if ((Text 104) -ne 'Stop search' -or (Text 131) -notmatch '/ 508') { throw 'Dual-subnet scan stopped on connect' }
     if ((Text 127) -ne '62.5') { throw 'Polling overwrote edit' }
     if (([E1682Smoke]::GetWindowLong([E1682Smoke]::GetDlgItem($window, 120), -16) -band 0x800) -ne 0) {
@@ -110,19 +111,19 @@ try {
     if ((Text 144) -notmatch '^[0-9]+$') { throw 'DIV readback missing' }
     [void][E1682Smoke]::Send($window,140,0x00b1,0,5)
     $selected = [E1682Smoke]::Send($window,140,0x00b0,0,0)
-    $reading = Text 114
-    Wait-Until { (Text 114) -ne $reading } 'Poll during information selection'
+    $reading = Status-Part 1
+    Wait-Until { (Status-Part 1) -ne $reading } 'Poll during information selection'
     if ([E1682Smoke]::Send($window,140,0x00b0,0,0) -ne $selected) { throw 'Polling changed selection' }
     Click 104
     Wait-Until { (Text 131) -match 'Stopped' } 'Scan cancellation did not preserve progress'
     if ((Text 109) -ne 'Disconnect') { throw 'Scan cancellation disconnected the board' }
     Write-Output ("Scan stopped with device still connected: " + (Text 131))
     Click 109
-    Wait-Until { (Text 112) -match 'Disconnected' } 'Disconnect failed'
+    Wait-Until { (Status-Part 0) -match 'Disconnected' } 'Disconnect failed'
     $padded = ($DeviceIp.Split('.')[0..2] -join '.') + '.' + $DeviceIp.Split('.')[3].PadLeft(3,'0')
     Field 107 $padded
     Click 109
-    Wait-Until { (Text 112) -eq 'Connected' } 'Padded manual connection failed'
+    Wait-Until { (Status-Part 0) -eq 'Connected' } 'Padded manual connection failed'
     if ((Text 107) -ne $DeviceIp -or (Text 116) -ne $DeviceIp) { throw 'Canonical endpoint mismatch' }
     Check-ConnectedSearch
     Click 134
@@ -139,7 +140,7 @@ try {
     if ($VerifyRangeRestore) {
         if ([E1682Smoke]::Send($window,125,0x0147,0,0) -ne 1) {throw 'Range restore test requires the original 10 V range'}
         [E1682Smoke]::Click($dlg,1)
-        Wait-Until { (Text 112) -eq 'Selected settings restored' } 'Selected range was not restored'
+        Wait-Until { (Status-Part 0) -eq 'Selected settings restored' } 'Selected range was not restored'
     } else {
         [void][E1682Smoke]::PostMessage($dlg,0x0112,[IntPtr]0xF060,[IntPtr]::Zero)
     }
@@ -149,17 +150,17 @@ try {
             Apply-Address $AlternateIp
             Check-ConnectedSearch
             Click 109
-            Wait-Until { (Text 112) -match 'Disconnected' } 'Disconnect at new IP failed'
+            Wait-Until { (Status-Part 0) -match 'Disconnected' } 'Disconnect at new IP failed'
             [E1682Smoke]::DoubleClickFirst($window)
-            Wait-Until { (Text 112) -eq 'Connected' -and (Text 107) -eq $AlternateIp } 'Result retained stale IP'
+            Wait-Until { (Status-Part 0) -eq 'Connected' -and (Text 107) -eq $AlternateIp } 'Result retained stale IP'
         } finally {
             if ((Text 107) -eq $AlternateIp) {
-                if ((Text 112) -notmatch 'Connected|verified after restart') {
+                if ((Status-Part 0) -notmatch 'Connected|verified after restart') {
                     if ((Text 109) -ne 'Connect') { Click 109 }
                     Wait-Until { (Text 109) -eq 'Connect' } 'Recovery button did not return to Connect' 25
                     Field 107 $AlternateIp
                     Click 109
-                    Wait-Until { (Text 112) -eq 'Connected' } 'Recovery connection to temporary address failed' 15
+                    Wait-Until { (Status-Part 0) -eq 'Connected' } 'Recovery connection to temporary address failed' 15
                 }
                 Apply-Address $DeviceIp
             }

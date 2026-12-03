@@ -1,9 +1,12 @@
 param(
     [Parameter(Mandatory=$true)][string]$OutputDirectory,
     [string]$Exe,
-    [string]$DeviceIp
+    [string]$DeviceIp,
+    [switch]$VerifySearchStatus,
+    [switch]$CancelVerification
 )
 $ErrorActionPreference = 'Stop'
+if ($CancelVerification -and !$VerifySearchStatus) { throw '-CancelVerification requires -VerifySearchStatus' }
 . (Join-Path $PSScriptRoot 'win32.ps1')
 $Exe = Resolve-E1682Executable $Exe
 Add-Type -AssemblyName System.Drawing
@@ -30,6 +33,29 @@ public static class E1682Capture {
     [DllImport("dwmapi.dll")] static extern int DwmFlush();
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h,uint attr,ref int value,int size);
     [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr h,IntPtr r,IntPtr region,uint flags);
+    [StructLayout(LayoutKind.Sequential)] struct ScrollInfo {
+        public uint size, mask;
+        public int min, max;
+        public uint page;
+        public int position, track;
+    }
+    [DllImport("user32.dll")] static extern bool GetScrollInfo(IntPtr h, int axis, ref ScrollInfo scroll);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
+    public static string SearchGeometry(IntPtr h) {
+        var geometry = new System.Text.StringBuilder();
+        foreach (int id in new int[]{106,112,128,200,201}) {
+            var rect = Bounds(GetDlgItem(h,id));
+            geometry.AppendFormat("{0},{1},{2},{3};", rect.l,rect.t,rect.r,rect.b);
+        }
+        geometry.Append(GetWindowLong(h,-16) & 0x00300000);
+        foreach (int axis in new int[]{0,1}) {
+            var scroll = new ScrollInfo{size=(uint)Marshal.SizeOf(typeof(ScrollInfo)),mask=7};
+            GetScrollInfo(h,axis,ref scroll);
+            geometry.AppendFormat(":{0},{1},{2},{3}",scroll.min,scroll.max,scroll.page,scroll.position);
+        }
+        return geometry.ToString();
+    }
     public static R Bounds(IntPtr h) { R r; GetWindowRect(h,out r); return r; }
     public static void Reveal(IntPtr h,IntPtr filter) {
         var r=Bounds(h); var f=Bounds(filter); P pointer; GetCursorPos(out pointer);
@@ -86,12 +112,14 @@ public static class E1682Capture {
 '@
 $folder = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
 $oldContext = [E1682Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
-$app = Start-Process -FilePath (Resolve-Path -LiteralPath $Exe).Path -ArgumentList '--standard-user' -WindowStyle Hidden -PassThru
+$launch = @{ FilePath=(Resolve-Path -LiteralPath $Exe).Path; WindowStyle='Hidden'; PassThru=$true }
+if (!$VerifySearchStatus) { $launch.ArgumentList='--standard-user' }
+$app = Start-Process @launch
 $window = [IntPtr]::Zero
 try {
     if (!$app.WaitForInputIdle(6000)) { throw 'Startup timed out' }
+    Wait-Until { [E1682Smoke]::Find($app.Id) -ne [IntPtr]::Zero } 'Main window missing' 20
     $window = [E1682Smoke]::Find($app.Id)
-    if (!$window.ToInt64()) { throw 'Main window missing' }
     $adapter = [E1682Smoke]::GetDlgItem($window,100)
     $scope = [E1682Smoke]::GetDlgItem($window,101)
     [E1682Capture]::Reveal($window,$adapter)
@@ -103,6 +131,30 @@ try {
     [E1682Capture]::SaveFilter($window,$adapter,(Join-Path $folder 'adapter-uncovered.png'))
     [E1682Capture]::SaveFilter($window,$scope,(Join-Path $folder 'scope-uncovered.png'))
     Write-Output ("Captured first and uncovered filter rows at " + [E1682Capture]::GetDpiForWindow($window) + ' DPI')
+    if ($VerifySearchStatus) {
+        $idleSearch = Text 104
+        Click 104
+        Wait-Until { (Text 104) -ne $idleSearch -and (Text 131) -match '/ 508' } 'Recommended search did not start'
+        $geometry = [E1682Capture]::SearchGeometry($window)
+        [E1682Capture]::Save($window,(Join-Path $folder 'search-before-zh.png'))
+        Wait-Until { (Text 104) -ne $idleSearch -and (Status-Part 2) -match 'IP' } 'Native verification did not start' 35
+        if ((Text 131) -notmatch '508 / 508' -or $geometry -ne [E1682Capture]::SearchGeometry($window)) {
+            throw 'Native verification changed the search geometry or candidate count'
+        }
+        [E1682Capture]::Save($window,(Join-Path $folder 'search-verifying-zh.png'))
+        if ($CancelVerification) {
+            $runningCount = Text 131
+            Click 104
+            Wait-Until { (Text 104) -eq $idleSearch -and (Text 131) -ne $runningCount } 'Native verification did not stop' 35
+        } else {
+            Wait-Until { (Text 104) -eq $idleSearch } 'Native verification did not finish' 35
+        }
+        if ($geometry -ne [E1682Capture]::SearchGeometry($window)) { throw 'Search completion changed geometry' }
+        if ((Status-Part 2) -match 'TCP') { throw "Native search fell back to TCP: $(Status-Part 2)" }
+        $suffix = if ($CancelVerification) { 'stopped' } else { 'complete' }
+        [E1682Capture]::Save($window,(Join-Path $folder "search-$suffix-zh.png"))
+        Write-Output "Stable geometry through native verification and $suffix with $(Text 131)"
+    }
     if ($DeviceIp) {
         Click 104
         Wait-Until { [E1682Smoke]::ListCount($window) -gt 0 } 'No discovery result' 25

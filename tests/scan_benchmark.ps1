@@ -1,6 +1,7 @@
 param(
     [int]$Rounds = 5,
-    [string]$DeviceIp = '192.168.0.22',
+    [Parameter(Mandatory=$true)]
+    [string]$DeviceIp,
     [string]$Exe
 )
 $ErrorActionPreference='Stop'
@@ -47,9 +48,9 @@ try {
                     $first=$elapsed
                     [E1682Smoke]::DoubleClickFirst($window)
                 }
-                if ((Text 112) -eq 'Connected' -and (Text 107) -eq $DeviceIp) {
+                if ((Status-Part 0) -eq 'Connected' -and (Text 107) -eq $DeviceIp) {
                     $connected=$true
-                    $stamp=Text 114
+                    $stamp=Status-Part 1
                     if ($stamp -ne $lastRead) {
                         if ($null -ne $lastTime) {$gaps+=($elapsed-$lastTime)}
                         $lastRead=$stamp
@@ -57,7 +58,7 @@ try {
                     }
                 }
                 if ($button -eq 'Search' -and $null -ne $first) {break}
-                if ($elapsed -gt 40000) {throw "Search timed out: $(Text 131) / $(Text 112)"}
+                if ($elapsed -gt 40000) {throw "Search timed out: $(Text 131) / $(Status-Part 0)"}
                 Start-Sleep -Milliseconds 15
             } while ($true)
             if (!$connected -or !$gaps.Count -or (Text 131) -notmatch '254 / 254') {throw "Missing connection, poll or full scan: $(Text 131)"}
@@ -66,7 +67,7 @@ try {
                 FoundMs=[math]::Round($first,1);UiP95Ms=[math]::Round($sorted[[math]::Ceiling($sorted.Count*.95)-1],2);
                 MaxPollMs=[math]::Round(($gaps|Measure-Object -Maximum).Maximum,1)} | ConvertTo-Json -Compress
             Click 109
-            Wait-Until {(Text 112) -match 'Disconnected'} 'Disconnect'
+            Wait-Until {(Status-Part 0) -match 'Disconnected'} 'Disconnect'
             Start-Sleep -Milliseconds 700
         }
     }

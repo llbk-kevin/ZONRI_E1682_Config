@@ -25,6 +25,8 @@ struct Target {
     Endpoint endpoint;
     Adapter adapter;
     Subnet subnet;
+    std::optional<Mac> expectedMac{};
+    bool directed{};
 };
 struct Job {
     Action action{};
@@ -42,24 +44,30 @@ struct ScanProgress {
     unsigned checked{}, total{}, found{};
     bool finished{}, stopped{};
     std::vector<std::pair<Subnet, std::wstring>> skipped;
+    std::wstring nativeNote;
 };
+enum class LinkPath { none, tcp, directed };
 enum class EventKind { state, snapshot, hit, networkPending, progress };
 struct Event {
     EventKind kind{};
     Phase phase{};
     std::wstring text;
     std::optional<Info> info;
+    std::optional<Target> target;
     std::optional<Hit> hit;
     std::optional<Network> pending;
     std::optional<Network> previous;
+    std::wstring adapterKey;
     ScanProgress progress;
     Fields applied{};
+    LinkPath path{};
+    bool directed{}, uncertain{}, verified{};
 };
 
 class Session {
 public:
     using OpenDevice = std::function<void(Connection&, Endpoint, Binding, std::stop_token)>;
-    Session(bool elevated, std::function<void()> notify, AddressService* service = nullptr, OpenDevice openDevice = {});
+    Session(bool elevated, std::function<void()> notify, NetworkService* service = nullptr, OpenDevice openDevice = {});
     ~Session();
     void submit(Job job);
     void cancel();
@@ -72,19 +80,37 @@ private:
     void emit(Event event);
     void state(Phase phase, std::wstring text);
     void snapshot(const Info& info, Fields applied = 0);
-    void pendingEvent(Fields applied = 0);
-    void reserve(Endpoint endpoint, bool additional, std::stop_token stop);
+    void pendingEvent(Fields applied = 0, bool verified = false);
+    struct ProbeAddress {
+        NET_IFINDEX index{};
+        Ip ip{};
+        auto operator<=>(const ProbeAddress&) const = default;
+        bool sharesLink(const ProbeAddress& other) const {
+            return ip == other.ip && (!index || !other.index || index == other.index);
+        }
+    };
+    void reserve(ProbeAddress endpoint, bool additional, std::stop_token stop);
+    static bool containsAddress(const std::set<ProbeAddress>& entries, ProbeAddress address);
     void finishRestart(std::stop_token stop);
     void open(const Target& target, std::stop_token stop);
-    void disconnect();
+    std::wstring disconnect();
+    void closeLink();
+    void renewPin(bool force = false);
+    Info readTarget(const Target& target, std::stop_token stop);
     void fail(const std::wstring& message);
-    void checkDestination(const Info& before, const Network& desired, std::stop_token stop);
-    void stageNetwork(const Info& before, const Network& desired, Fields applied, std::stop_token stop);
+    Target networkTarget(const Network& desired) const;
+    Target checkDestination(const Info& before, const Network& desired, std::stop_token stop);
+    void stageNetwork(const Info& before, const Network& desired, Target target, Fields applied, std::stop_token stop);
+    void clearPending(bool verified);
+    std::wstring pendingStatus(bool offLink = false) const;
+    Target retryTarget(Target requested) const;
+    Info readRestoredMac(const Info& before, std::stop_token stop, bool reconnect);
+    void confirmMac(const Info& before, const Info& current);
     bool verified(const Info& before, const Info& after) const;
     Fields pendingAdc_{};
     void restore(Fields fields, std::stop_token stop);
     OpenDevice openDevice_;
-    AddressService* service_;
+    NetworkService* service_;
     bool elevated_;
     std::function<void()> notify_;
     std::mutex mutex_;
@@ -95,13 +121,18 @@ private:
     Connection connection_;
     TemporaryAddress lease_;
     Binding binding_{};
+    unsigned pin_{};
+    Clock::time_point nextPinRenewal_{};
     Target active_{};
-    std::optional<Info> last_, pendingBoard_;
+    std::optional<Info> last_, pendingBoard_, unverifiedMac_;
+    std::optional<Target> pendingTarget_;
+    bool networkUncertain_{}, restartRequested_{};
     std::optional<Network> previous_, pending_;
     bool online_{};
     std::mutex endpointMutex_;
     std::condition_variable_any endpointFree_;
-    std::set<Ip> reserved_, probing_;
+    std::set<ProbeAddress> reserved_, probing_;
+    std::optional<std::pair<ProbeAddress, std::stop_source>> nativeProbe_;
     Adapter sessionAdapter_;
     std::optional<Hit> verifiedHit_; // Protected by endpointMutex_, shared with discovery.
     std::jthread scanner_;

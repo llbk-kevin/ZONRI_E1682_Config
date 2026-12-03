@@ -45,6 +45,37 @@ public static class E1682Smoke {
         SendMessage(GetDlgItem(parent, id), 0x000C, IntPtr.Zero, new StringBuilder(text));
     }
     [DllImport("user32.dll", EntryPoint="SendMessageW")] static extern IntPtr Msg(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr VirtualAllocEx(IntPtr process, IntPtr address, UIntPtr size, uint allocation, uint protection);
+    [DllImport("kernel32.dll")] static extern bool VirtualFreeEx(IntPtr process, IntPtr address, UIntPtr size, uint freeType);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] output, UIntPtr size, out UIntPtr read);
+    [DllImport("kernel32.dll")] static extern bool WriteProcessMemory(IntPtr process, IntPtr address, byte[] data, UIntPtr size, out UIntPtr written);
+    public static string StatusPart(IntPtr parent, int pane) {
+        IntPtr status = GetDlgItem(parent, 112);
+        if (status == IntPtr.Zero) return "";
+        uint id;
+        GetWindowThreadProcessId(status, out id);
+        IntPtr process = OpenProcess(0x18, false, id);
+        if (process == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        IntPtr buffer = IntPtr.Zero;
+        var bytes = new byte[2048];
+        var size = (UIntPtr)bytes.Length;
+        try {
+            buffer = VirtualAllocEx(process, IntPtr.Zero, size, 0x3000, 4);
+            if (buffer == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+            // SB_GETTEXTW uses an address in the target process.
+            int chars = Msg(status, 0x40D, (IntPtr)(pane + 1), buffer).ToInt32() & 0xffff;
+            if (chars >= bytes.Length / 2) throw new InvalidOperationException("Status pane exceeds test buffer");
+            UIntPtr read;
+            if (!ReadProcessMemory(process, buffer, bytes, size, out read))
+                throw new System.ComponentModel.Win32Exception();
+            return Encoding.Unicode.GetString(bytes, 0, chars * 2);
+        } finally {
+            if (buffer != IntPtr.Zero) VirtualFreeEx(process, buffer, UIntPtr.Zero, 0x8000);
+            CloseHandle(process);
+        }
+    }
     public static IntPtr Dialog(int pid,int marker) {
         IntPtr answer=IntPtr.Zero;
         EnumWindows(delegate(IntPtr h,IntPtr d) {
@@ -67,19 +98,73 @@ public static class E1682Smoke {
     public static int ListCount(IntPtr parent) {
         return (int)Msg(GetDlgItem(parent,106),0x1004,IntPtr.Zero,IntPtr.Zero);
     }
-    public static void DoubleClickFirst(IntPtr parent) {
+    [StructLayout(LayoutKind.Sequential)] struct ListItem {
+        public uint mask;
+        public int item, subItem;
+        public uint state, stateMask;
+        public IntPtr text;
+        public int capacity, image;
+        public IntPtr param;
+        public int indent, groupId;
+        public uint columnCount;
+        public IntPtr columns, formats;
+        public int group;
+    }
+    public static string ResultText(IntPtr parent, int row, int column) {
         IntPtr list = GetDlgItem(parent,106);
-        // LVM_GETITEMPOSITION is a pointer-based message. Mouse hit-testing instead
-        // uses the actual list header height in this process-independent smoke test.
-        var header=Msg(list,0x101F,IntPtr.Zero,IntPtr.Zero);
+        uint id;
+        GetWindowThreadProcessId(list, out id);
+        IntPtr process = OpenProcess(0x38, false, id);
+        if (process == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        IntPtr buffer = IntPtr.Zero, itemStorage = IntPtr.Zero;
+        int itemBytes = Marshal.SizeOf(typeof(ListItem));
+        try {
+            buffer = VirtualAllocEx(process, IntPtr.Zero, (UIntPtr)512, 0x3000, 4);
+            if (buffer == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+            const int offset = 128;
+            var item = new ListItem { item = row, subItem = column, text = buffer + offset, capacity = (512 - offset) / 2 };
+            itemStorage = Marshal.AllocHGlobal(itemBytes);
+            Marshal.StructureToPtr(item, itemStorage, false);
+            var wire = new byte[itemBytes];
+            Marshal.Copy(itemStorage, wire, 0, itemBytes);
+            UIntPtr transferred;
+            if (!WriteProcessMemory(process, buffer, wire, (UIntPtr)itemBytes, out transferred))
+                throw new System.ComponentModel.Win32Exception();
+            int chars = (int)Msg(list, 0x1073, (IntPtr)row, buffer); // LVM_GETITEMTEXTW
+            if (chars == 0) return "";
+            var text = new byte[chars * 2];
+            if (!ReadProcessMemory(process, buffer + offset, text, (UIntPtr)text.Length, out transferred))
+                throw new System.ComponentModel.Win32Exception();
+            return Encoding.Unicode.GetString(text);
+        } finally {
+            if (itemStorage != IntPtr.Zero) Marshal.FreeHGlobal(itemStorage);
+            if (buffer != IntPtr.Zero) VirtualFreeEx(process, buffer, UIntPtr.Zero, 0x8000);
+            CloseHandle(process);
+        }
+    }
+    public static int SelectedResult(IntPtr parent) {
+        return (int)Msg(GetDlgItem(parent,106),0x100C,(IntPtr)(-1),(IntPtr)2); // LVM_GETNEXTITEM / LVNI_SELECTED
+    }
+    public static void DoubleClickFirst(IntPtr parent) { ClickResult(parent, 0, true); }
+    public static void ClickResult(IntPtr parent, int row, bool activate) {
+        IntPtr list = GetDlgItem(parent,106);
+        var header = Msg(list,0x101F,IntPtr.Zero,IntPtr.Zero);
         Rect rect;
         GetWindowRect(header,out rect);
-        int y=rect.bottom-rect.top+6;
-        var at=(IntPtr)((y<<16)|20);
+        int top = rect.bottom - rect.top;
+        // LVM_APPROXIMATEVIEWRECT yields the report's current, DPI-aware row pitch.
+        int four = Msg(list,0x1040,(IntPtr)4,(IntPtr)(-1)).ToInt32() >> 16;
+        int five = Msg(list,0x1040,(IntPtr)5,(IntPtr)(-1)).ToInt32() >> 16;
+        int pitch = five - four;
+        if (pitch < 6 && row > 0) throw new InvalidOperationException("Unable to measure list rows");
+        var at = (IntPtr)(((top + row * pitch + 6) << 16) | 20);
+        // Queue both ends of each click before the native control starts its drag detection.
         PostMessage(list,0x0201,(IntPtr)1,at);
         PostMessage(list,0x0202,IntPtr.Zero,at);
-        PostMessage(list,0x0203,(IntPtr)1,at);
-        PostMessage(list,0x0202,IntPtr.Zero,at);
+        if (activate) {
+            PostMessage(list,0x0203,(IntPtr)1,at);
+            PostMessage(list,0x0202,IntPtr.Zero,at);
+        }
     }
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window,out Rect rect);
@@ -123,8 +208,9 @@ function Wait-Until([scriptblock]$Condition, [string]$Description, [int]$Seconds
         if (& $Condition) { return }
         Start-Sleep -Milliseconds 60
     } until ([DateTime]::UtcNow -ge $deadline)
-    throw "$Description; status=$([E1682Smoke]::Read($window, 112)); scan=$([E1682Smoke]::Read($window, 131))"
+    throw "$Description; status=$(Status-Part 0); scan=$(Text 131); details=$(Status-Part 2)"
 }
 function Click([int]$Id) { [E1682Smoke]::Click($window, $Id) }
+function Status-Part([int]$Pane) { [E1682Smoke]::StatusPart($window, $Pane) }
 function Text([int]$Id) { [E1682Smoke]::Read($window, $Id) }
 function Field([int]$Id, [string]$Value) { [E1682Smoke]::Write($window, $Id, $Value) }

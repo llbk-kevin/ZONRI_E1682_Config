@@ -90,7 +90,8 @@ void checkCentered(HWND owner, HWND dlg) {
 }
 const wchar_t* screenshots = _wgetenv(L"E1682_SCREENSHOTS");
 using Edges = std::array<DWORD, 18>;
-Edges saveWindow(HWND w, const std::wstring& name, bool checkFilters = false) {
+using SubnetEdges = std::array<DWORD, 12>;
+Edges saveWindow(HWND w, const std::wstring& name, bool checkFilters = false, SubnetEdges* subnetEdges = nullptr) {
     Edges edges{};
     if (!screenshots || !*screenshots) return edges;
     auto r=bounds(w);
@@ -132,6 +133,32 @@ Edges saveWindow(HWND w, const std::wstring& name, bool checkFilters = false) {
             }
         }
     }
+    if (subnetEdges) {
+        auto field = bounds(GetDlgItem(w,102));
+        OffsetRect(&field,-r.left,-r.top);
+        auto pixel = [&](int x, int y) { return static_cast<DWORD*>(pixels)[y*width+x]&0xffffff; };
+        unsigned slot = 0;
+        for (int side = 0; side < 4; ++side) {
+            for (int part : {1,2,3}) {
+                const int x = side < 2 ? (side == 0 ? field.left : field.right - 1)
+                                       : field.left + (field.right - field.left) * part / 4;
+                const int y = side >= 2 ? (side == 2 ? field.top : field.bottom - 1)
+                                       : field.top + (field.bottom - field.top) * part / 4;
+                const int dx = side == 0 ? 1 : side == 1 ? -1 : 0;
+                const int dy = side == 2 ? 1 : side == 3 ? -1 : 0;
+                check(x-dx>=0 && x-dx<width && y-dy>=0 && y-dy<height &&
+                      x+4*dx>=0 && x+4*dx<width && y+4*dy>=0 && y+4*dy<height, "capture contains full subnet field");
+                const auto background = pixel(x-dx,y-dy);
+                const auto inside = pixel(x+4*dx,y+4*dy);
+                DWORD edge = 0xffffffff;
+                for (int offset=0; offset<3; ++offset) {
+                    const auto color = pixel(x+offset*dx,y+offset*dy);
+                    if (color != background && color != inside) { edge = color; break; }
+                }
+                (*subnetEdges)[slot++] = edge;
+            }
+        }
+    }
     SelectObject(dc,old);
     DeleteObject(bitmap);
     DeleteDC(dc);
@@ -152,6 +179,68 @@ void checkUncovered(HWND w, const std::wstring& suffix) {
     RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE);
     check(saveWindow(w,L"uncovered-"+suffix,true)==first,"filter top border changed after occlusion");
 }
+void checkSubnetBorder(HWND w, int dpi, bool english) {
+    auto scope = GetDlgItem(w,101);
+    auto field = GetDlgItem(w,102);
+    const auto suffix = std::to_wstring(dpi) + (english ? L"-en" : L"-zh");
+    const auto choice = [&](int index) {
+        SendMessageW(scope,CB_SETCURSEL,index,0);
+        SendMessageW(w,WM_COMMAND,MAKEWPARAM(101,CBN_SELCHANGE),reinterpret_cast<LPARAM>(scope));
+    };
+    const auto take = [&](const std::wstring& name) {
+        SubnetEdges samples{};
+        saveWindow(w,name+suffix,false,&samples);
+        check(std::ranges::none_of(samples,[](DWORD color) { return color == 0xffffffff; }),
+              "custom subnet field border is incomplete");
+        return samples;
+    };
+    choice(2);
+    check(IsWindowVisible(field) && (GetWindowLongW(field,GWL_EXSTYLE)&WS_EX_CLIENTEDGE), "visible native subnet edge");
+    const auto boundary = bounds(field);
+    POINT mouse{};
+    GetCursorPos(&mouse);
+    check(!PtInRect(&boundary,mouse),"pointer must remain outside custom subnet field");
+    const auto first = take(L"subnet-first-");
+    HWND cover = CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"",WS_POPUP,
+                                 boundary.left-2,boundary.top-2,boundary.right-boundary.left+4,
+                                 boundary.bottom-boundary.top+4,w,nullptr,GetModuleHandleW(nullptr),nullptr);
+    check(cover!=nullptr,"subnet cover");
+    ShowWindow(cover,SW_SHOWNOACTIVATE);
+    UpdateWindow(cover);
+    DestroyWindow(cover);
+    check(take(L"subnet-uncovered-")==first,"subnet border changed after occlusion");
+
+    // Keyboard focus may change the theme color. Leaving the field must restore all four edges.
+    const DWORD reader = GetCurrentThreadId(), ui = GetWindowThreadProcessId(w,nullptr);
+    check(AttachThreadInput(reader,ui,TRUE),"attach subnet focus test");
+    SetFocus(field);
+    const bool focused = GetFocus()==field;
+    SetFocus(scope);
+    const bool blurred = GetFocus()==scope;
+    AttachThreadInput(reader,ui,FALSE);
+    check(focused && blurred,"subnet field received and released keyboard focus");
+    take(L"subnet-unfocused-");
+    RECT original = bounds(w);
+    SetWindowPos(w,nullptr,original.left,original.top,original.right-original.left+MulDiv(29,dpi,96),
+                 original.bottom-original.top,SWP_NOACTIVATE|SWP_NOZORDER);
+    RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN);
+    std::this_thread::sleep_for(70ms);
+    take(L"subnet-resized-");
+    SetWindowPos(w,nullptr,original.left,original.top,MulDiv(750,dpi,96),
+                 MulDiv(550,dpi,96),SWP_NOACTIVATE|SWP_NOZORDER);
+    SendMessageW(w,WM_HSCROLL,SB_RIGHT,0);
+    RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN);
+    std::this_thread::sleep_for(70ms);
+    take(L"subnet-scrolled-");
+    SetWindowPos(w,nullptr,original.left,original.top,original.right-original.left,
+                 original.bottom-original.top,SWP_NOACTIVATE|SWP_NOZORDER);
+    SendMessageW(w,WM_HSCROLL,SB_LEFT,0);
+    choice(0);
+    check(!IsWindowVisible(field),"custom subnet was not hidden");
+    choice(2);
+    take(L"subnet-restored-");
+    choice(0);
+}
 void scaleDialog(HWND dialog, int dpi) {
     const auto initial=GetDpiForWindow(dialog);
     if (initial==static_cast<UINT>(dpi)) {
@@ -169,6 +258,68 @@ void scaleDialog(HWND dialog, int dpi) {
     std::this_thread::sleep_for(180ms);
     RedrawWindow(dialog,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE|RDW_ERASE);
 }
+
+void checkStatusBar(HWND w, int dpi) {
+    const auto bar = GetDlgItem(w, 112);
+    wchar_t className[32]{};
+    GetClassNameW(bar, className, static_cast<int>(std::size(className)));
+    check(std::wstring_view(className) == STATUSCLASSNAMEW &&
+          SendMessageW(bar, SB_GETPARTS, 0, 0) == 5, "native status bar with connection path and a margin");
+    RECT client{};
+    GetClientRect(w, &client);
+    MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
+    check(GetTopWindow(w) == bar, "scrollable siblings can paint over the status bar");
+    const auto footer = bounds(bar);
+    check(footer.left == client.left && footer.right == client.right &&
+          footer.bottom == client.bottom && footer.top < footer.bottom,
+          "status bar stays within the client bottom");
+    RECT part[5]{};
+    for (int i = 0; i < 5; ++i)
+        check(SendMessageW(bar, SB_GETRECT, i, reinterpret_cast<LPARAM>(&part[i])) != FALSE &&
+              part[i].left < part[i].right && (i == 0 || part[i].left >= part[i-1].right),
+              "status panes overlap or have no width");
+    const int inset = part[1].left + 2;
+    check(std::abs(inset - MulDiv(12, dpi, 96)) <= MulDiv(4, dpi, 96),
+          "connection status aligns with the section inset");
+    const auto margin = SendMessageW(bar, SB_GETTEXTLENGTHW, 0, 0);
+    check(LOWORD(margin) == 0 && (HIWORD(margin) & SBT_NOBORDERS), "empty leading pane is borderless");
+    wchar_t status[1024]{}, tooltip[1024]{};
+    auto present = SendMessageW(bar, SB_GETTEXTW, 1, reinterpret_cast<LPARAM>(status));
+    SendMessageW(bar, SB_GETTIPTEXTW, MAKEWPARAM(1, std::size(tooltip)), reinterpret_cast<LPARAM>(tooltip));
+    check(LOWORD(present) && std::wstring_view(status) == tooltip, "connection status has complete tooltip text");
+}
+
+void checkStatusUpdates(HWND w, bool english) {
+    const auto bar = GetDlgItem(w, 112);
+    const auto geometry = [&] {
+        std::vector<LONG> values;
+        for (int id : {106,112,128,200,201}) {
+            const auto rect = bounds(GetDlgItem(w,id));
+            values.insert(values.end(), {rect.left, rect.top, rect.right, rect.bottom});
+        }
+        values.push_back(GetWindowLongW(w,GWL_STYLE) & (WS_HSCROLL|WS_VSCROLL));
+        for (int axis : {SB_HORZ,SB_VERT}) {
+            SCROLLINFO info{};
+            info.cbSize = sizeof(info);
+            info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+            GetScrollInfo(w,axis,&info);
+            values.insert(values.end(), {info.nMin, info.nMax, static_cast<LONG>(info.nPage), info.nPos});
+        }
+        return values;
+    };
+    const auto original = geometry();
+    const auto progress = text(w,131);
+    SetDlgItemTextW(w,131,english ? L"Checked 508 / 508     Found 3" : L"已检查 508 / 508     发现 3");
+    for (const auto* note : {english ? L"Verifying devices that share an IP" : L"正在核验同 IP 设备",
+                            english ? L"Native discovery unavailable; used TCP search: permission denied" :
+                                      L"原生发现不可用，已使用 TCP 搜索：缺少权限", L""}) {
+        SendMessageW(bar, SB_SETTEXTW, 3, reinterpret_cast<LPARAM>(note));
+        const HWND last = GetDlgItem(w,128);
+        RedrawWindow(bar,nullptr,nullptr,RDW_UPDATENOW|RDW_INVALIDATE);
+        check(IsWindow(last) && geometry() == original, "search status changes content or scroll geometry");
+    }
+    SetDlgItemTextW(w,131,progress.c_str());
+}
 void checkLayout(HWND w, HWND list, int dpi) {
     auto r = [&](int id) { return bounds(GetDlgItem(w, id)); };
     const int gap = MulDiv(4, dpi, 96);
@@ -178,13 +329,28 @@ void checkLayout(HWND w, HWND list, int dpi) {
           r(103).top == r(101).top && r(103).bottom == r(101).bottom, "search port differs from closed combo");
     check(r(103).right == r(106).right && !(GetWindowLongW(GetDlgItem(w,102),GWL_STYLE)&WS_VISIBLE), "search port placement");
     check(r(103).left-r(101).right <= MulDiv(13,dpi,96), "phantom custom subnet gap");
-    check(r(107).right < r(108).left && r(108).right < r(109).left && r(109).top==r(108).top &&
-          r(109).bottom==r(108).bottom && r(107).bottom==r(108).bottom,
-          "connection actions must share the endpoint row");
-    for (int id : {133,134}) check(std::abs((r(id).right-r(id).left)-(r(109).right-r(109).left))<=1 &&
-          std::abs((r(id).bottom-r(id).top)-(r(109).bottom-r(109).top))<=1,"equal maintenance buttons");
-    check(r(133).left>=r(112).right && r(134).left>=r(114).right &&
-          r(133).left==r(134).left && r(134).top>r(133).bottom, "maintenance actions beside status");
+    check(r(107).right < r(108).left && r(107).top == r(108).top &&
+          r(107).bottom == r(108).bottom && r(109).top > r(108).bottom &&
+          r(109).left == r(107).left && r(134).right == r(108).right,
+          "endpoint occupies a full row above the actions");
+    check(r(133).left > r(109).right && r(134).left > r(133).right &&
+          std::abs((r(133).left-r(109).right)-(r(134).left-r(133).right))<=1,
+          "equal maintenance gaps");
+    for (int id : {109,133,134}) {
+        const auto button = r(id);
+        check(button.top == r(109).top && button.bottom == r(109).bottom &&
+              button.right-button.left == r(109).right-r(109).left, "equal horizontal buttons");
+        const auto dc = GetDC(GetDlgItem(w,id));
+        const auto font = reinterpret_cast<HFONT>(SendDlgItemMessageW(w,id,WM_GETFONT,0,0));
+        const auto previous = SelectObject(dc,font);
+        const auto name = text(w,id);
+        SIZE extent{};
+        GetTextExtentPoint32W(dc,name.c_str(),static_cast<int>(name.size()),&extent);
+        SelectObject(dc,previous);
+        ReleaseDC(GetDlgItem(w,id),dc);
+        check(button.right-button.left >= extent.cx+MulDiv(16,dpi,96), "maintenance caption fits");
+    }
+    checkStatusBar(w, dpi);
     for (int id=140;id<145;++id) {
         check(r(id).left==r(140).left && r(id).right==r(140).right &&
               r(id).left>r(230+id-140).right, "hardware information columns");
@@ -196,11 +362,8 @@ void checkLayout(HWND w, HWND list, int dpi) {
         check(row.left==first.left && row.right==first.right && row.top>r(field-1).top, "network field grid");
     }
     check(r(122).left==first.left && r(122).right==first.right, "network apply alignment");
-    check(r(107).top==r(108).top && std::abs((r(109).right-r(107).left) -
+    check(std::abs((r(108).right-r(107).left) -
           (first.right-r(208).left))<=2, "unequal connection and settings columns");
-    const int buttonGap = MulDiv(12,dpi,96);
-    check(std::abs(r(133).top-r(109).bottom-buttonGap)<=1 &&
-          std::abs(r(134).top-r(133).bottom-buttonGap)<=1, "maintenance buttons evenly spaced");
     check(r(125).top>r(122).bottom && r(127).top>r(125).bottom &&
           r(125).left==first.left && r(127).left==first.left &&
           r(125).right==r(127).right && r(125).right<r(126).left &&
@@ -234,7 +397,7 @@ void checkLayout(HWND w, HWND list, int dpi) {
         return total<=c.right && total>=c.right-2 && !(GetWindowLongW(list,GWL_STYLE)&WS_HSCROLL);
     }, "horizontal list scrollbar or unfilled columns");
     std::cout << "DPI " << dpi << " filter gaps " << r(100).top-r(202).bottom << "/"
-              << r(101).top-r(203).bottom << " px, column widths " << r(109).right-r(107).left
+              << r(101).top-r(203).bottom << " px, column widths " << r(108).right-r(107).left
               << "/" << first.right-r(208).left << " px\n";
 }
 void copyDetails(HWND w) {
@@ -273,19 +436,91 @@ void copyDetails(HWND w) {
     }
     AttachThreadInput(GetCurrentThreadId(),ui,FALSE);
 }
+void topologyTests() {
+    const RECT left{-1600,-280,0,820}, right{0,100,1536,924}, upper{600,-1000,1440,-50};
+    const RECT oldAreas[]{left,right,upper}, remaining[]{right,upper};
+    const RECT outer{-390,-185,650,540};
+    const RECT caption{-355,-176,420,-146};
+    const auto origin = windowRecoveryOrigin(outer, caption, oldAreas, remaining, right);
+    check(origin && origin->x >= right.left && origin->y >= right.top, "disconnected monitor left no recovery origin");
+    auto moved = caption;
+    OffsetRect(&moved, origin->x - outer.left, origin->y - outer.top);
+    RECT visible{};
+    check(IntersectRect(&visible,&moved,&right), "recovered title still inaccessible");
+    const RECT straddling{-300,130,360,162};
+    check(!windowRecoveryOrigin(outer,straddling,oldAreas,remaining,right), "accessible straddling title was recentered");
+    const RECT barelyVisible{-400,119,1,152};
+    check(!windowRecoveryOrigin(outer,barelyVisible,oldAreas,remaining,right), "reachable title sliver was recentered");
+    const RECT neverVisible{1500,-200,1800,-165};
+    check(!windowRecoveryOrigin(outer,neverVisible,oldAreas,remaining,right), "pre-existing offscreen title was recentered");
+    check(!windowRecoveryOrigin(outer,caption,oldAreas,oldAreas,right), "unchanged display geometry recovered a window");
+    const RECT oversized{-1600,-200,1000,1100};
+    const RECT small{40,50,600,360};
+    const RECT reduced[]{small};
+    const RECT oversizedCaption{-1560,-191,850,-161};
+    const auto oversizedOrigin = windowRecoveryOrigin(oversized,oversizedCaption,oldAreas,reduced,small);
+    check(oversizedOrigin && oversizedOrigin->x == small.left && oversizedOrigin->y == small.top,
+          "oversized window could not recover onto a small display");
+    auto oversizedMoved = oversizedCaption;
+    OffsetRect(&oversizedMoved, oversizedOrigin->x - oversized.left, oversizedOrigin->y - oversized.top);
+    check(IntersectRect(&visible,&oversizedMoved,&small), "oversized recovery left the title unreachable");
+}
+void movementTests(HWND w, int dpi) {
+    const auto initial = bounds(w);
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    check(GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST),&monitor), "test monitor unavailable");
+    const auto area = monitor.rcWork;
+    const LONG width = initial.right - initial.left, height = initial.bottom - initial.top;
+    const auto place = [&](LONG x, LONG y) {
+        check(SetWindowPos(w,nullptr,x,y,0,0,SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE), "move request failed");
+        const RECT expected{x,y,x+width,y+height};
+        const auto actual = bounds(w);
+        check(EqualRect(&expected,&actual), "ordinary movement was clamped");
+    };
+    const LONG x = area.left + (area.right - area.left - width) / 2;
+    const LONG y = area.top + (area.bottom - area.top - height) / 2;
+    SendMessageW(w,WM_ENTERSIZEMOVE,0,0);
+    place(x, area.top-22);
+    place(x, area.bottom-height+23);
+    const auto outside = bounds(w);
+    SendMessageW(w,WM_EXITSIZEMOVE,0,0);
+    SendMessageW(w,WM_DISPLAYCHANGE,32,0);
+    SendMessageW(w,WM_SETTINGCHANGE,SPI_SETWORKAREA,0);
+    std::this_thread::sleep_for(80ms);
+    const auto settled = bounds(w);
+    check(EqualRect(&outside,&settled), "unchanged display event or drag end moved the window");
+    place(initial.left,initial.top);
+
+    // Begin a preview, inject a mixed-DPI suggestion beyond the normal work area, then release.
+    SendMessageW(w,WM_ENTERSIZEMOVE,0,0);
+    SetWindowPos(w,nullptr,0,0,width-23,height-17,SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    const auto region = CreateRectRgn(0,0,0,0);
+    const auto combo = GetDlgItem(w,101);
+    check(region && GetWindowRgn(combo,region) == NULLREGION, "resize preview did not start");
+    RECT suggested{x,area.top-24,x+width+12,area.top-24+height+8};
+    const auto mixed = dpi == 144 ? 96 : 144;
+    SendMessageW(w,WM_DPICHANGED,MAKELONG(mixed,mixed),reinterpret_cast<LPARAM>(&suggested));
+    const auto dpiResult = bounds(w);
+    check(EqualRect(&suggested,&dpiResult), "DPI suggestion was clamped to a display");
+    checkStatusBar(w,mixed);
+    check(GetWindowRgn(combo,region) == NULLREGION, "DPI switch exposed sizing preview native child");
+    SendMessageW(w,WM_EXITSIZEMOVE,0,0);
+    check(GetWindowRgn(combo,region) != NULLREGION, "DPI preview did not restore the native child");
+    DeleteObject(region);
+    SendMessageW(w,WM_DPICHANGED,MAKELONG(dpi,dpi),reinterpret_cast<LPARAM>(&initial));
+}
+
 void viewportTests(HWND w) {
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
     GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &monitor);
-    const auto initial = bounds(w);
-    check(initial.left >= monitor.rcWork.left && initial.top >= monitor.rcWork.top &&
-          initial.right <= monitor.rcWork.right && initial.bottom <= monitor.rcWork.bottom, "startup outside work area");
     for (const auto screen : {SIZE{1280, 720}, SIZE{1920, 1080}}) {
         // Reserve a taskbar and also exercise a secondary monitor with a negative origin.
         const RECT work{-screen.cx, 40, 0, screen.cy};
         for (const int dpi : {96, 120, 144}) {
             RECT proposed{0, 0, MulDiv(896, dpi, 96), MulDiv(660, dpi, 96)};
-            const auto centered = fitWindowToWorkArea(proposed, work, true);
+            const auto centered = centerWindowInWorkArea(proposed, work);
             check(centered.left >= work.left && centered.top >= work.top && centered.right <= work.right &&
                   centered.bottom <= work.bottom, "small-screen work area containment");
             check(std::abs(centered.left + centered.right - work.left - work.right) <= 1 &&
@@ -300,8 +535,9 @@ void viewportTests(HWND w) {
                 SendMessageW(w, WM_HSCROLL, SB_RIGHT, 0);
                 RECT client{}; GetClientRect(w, &client);
                 MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
+                checkStatusBar(w, dpi);
                 const auto bottom = bounds(GetDlgItem(w,128));
-                check(bottom.bottom <= client.bottom && bottom.right <= client.right, "bottom controls inaccessible");
+                check(bottom.bottom <= bounds(GetDlgItem(w,112)).top && bottom.right <= client.right, "bottom controls inaccessible");
                 SendMessageW(w, WM_VSCROLL, SB_TOP, 0);
                 SendMessageW(w, WM_HSCROLL, SB_LEFT, 0);
                 auto top = bounds(GetDlgItem(w,100));
@@ -331,15 +567,91 @@ void viewportTests(HWND w) {
         RECT client{}; GetClientRect(w,&client); MapWindowPoints(w,nullptr,reinterpret_cast<POINT*>(&client),2);
         const auto r=bounds(GetDlgItem(w,109));
         return info.hwndFocus==GetDlgItem(w,109) && r.left>=client.left && r.right<=client.right &&
-               r.top>=client.top && r.bottom<=client.bottom;
+               r.top>=client.top && r.bottom<=bounds(GetDlgItem(w,112)).top;
     }, "Tab focus was not scrolled into view");
     AttachThreadInput(GetCurrentThreadId(),ui,FALSE);
     SendMessageW(w,WM_VSCROLL,SB_TOP,0);
     SendMessageW(w,WM_HSCROLL,SB_LEFT,0);
     SetDlgItemTextW(w,107,L"192.168.1.250");
 }
+void checkComboPopup(HWND combo, int rows) {
+    const auto selection = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    const bool wasEnabled = IsWindowEnabled(combo) != FALSE;
+    if (!wasEnabled) EnableWindow(combo, TRUE);
+    SendMessageW(combo, CB_SHOWDROPDOWN, TRUE, 0);
+    COMBOBOXINFO info{};
+    info.cbSize = sizeof(info);
+    const bool opened = GetComboBoxInfo(combo, &info) && IsWindowVisible(info.hwndList);
+    const auto popup = bounds(info.hwndList);
+    const auto rowHeight = SendMessageW(combo, CB_GETITEMHEIGHT, 0, 0);
+    SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+    if (!wasEnabled) EnableWindow(combo, FALSE);
+    check(opened && rowHeight > 0 && popup.bottom - popup.top >= rows * rowHeight,
+          "combo popup lost rows after resizing");
+    check(SendMessageW(combo, CB_GETCURSEL, 0, 0) == selection, "resize changed combo selection");
+}
+void resizeSweep(HWND w, HWND list, int dpi) {
+    const auto original = bounds(w);
+    const auto resize = [&](int width, int height) {
+        SetWindowPos(w, nullptr, 0, 0, MulDiv(width, dpi, 96), MulDiv(height, dpi, 96),
+                     SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+    };
+    SetDlgItemTextW(w,107,L"192.168.0.022");
+    const int combos[]{100, 101, 125};
+    RECT startingCombos[std::size(combos)]{};
+    const auto region = CreateRectRgn(0, 0, 0, 0);
+    check(region != nullptr, "could not inspect combo clipping");
+    for (unsigned i = 0; i < std::size(combos); ++i) startingCombos[i] = bounds(GetDlgItem(w,combos[i]));
+    const auto columnsFit = [&] {
+        RECT client{};
+        GetClientRect(list, &client);
+        int total = 0;
+        for (int i = 0; i < 4; ++i) total += ListView_GetColumnWidth(list,i);
+        return total == std::max<LONG>(0, client.right - 1) && !(GetWindowLongW(list,GWL_STYLE) & WS_HSCROLL);
+    };
+    SendMessageW(w, WM_ENTERSIZEMOVE, 0, 0);
+    for (const auto size : {SIZE{700,540}, SIZE{850,590}, SIZE{960,720}, SIZE{810,560}, SIZE{640,450}, SIZE{970,730}}) {
+        resize(size.cx, size.cy);
+        wait([&] {
+            RECT client{};
+            GetClientRect(w, &client);
+            MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
+            const auto footer = bounds(GetDlgItem(w,112));
+            return footer.right == client.right && footer.bottom == client.bottom;
+        }, "resize handling");
+        wait(columnsFit, "list columns did not fit during interactive resize");
+        checkStatusBar(w, dpi);
+        for (unsigned i = 0; i < std::size(combos); ++i) {
+            const auto combo = GetDlgItem(w,combos[i]);
+            const auto actual = bounds(combo);
+            // Only the outer window can change its screen origin during the sizing loop.
+            check(actual.right - actual.left == startingCombos[i].right - startingCombos[i].left &&
+                  GetWindowRgn(combo,region) == NULLREGION,
+                  "native combo was resized or exposed during the sizing loop");
+        }
+    }
+    SendMessageW(w, WM_EXITSIZEMOVE, 0, 0);
+    for (int id : combos)
+        check(GetWindowRgn(GetDlgItem(w,id),region) != NULLREGION, "native combo still clipped after sizing");
+    DeleteObject(region);
+    ShowWindow(w, SW_MAXIMIZE);
+    wait([&] { return IsZoomed(w) != FALSE; }, "maximize during resize sweep");
+    checkStatusBar(w, dpi);
+    ShowWindow(w, SW_RESTORE);
+    wait([&] { return !IsZoomed(w) && !IsIconic(w); }, "restore during resize sweep");
+    SetWindowPos(w, nullptr, original.left, original.top, original.right - original.left, original.bottom - original.top,
+                 SWP_NOACTIVATE | SWP_NOZORDER);
+    SendMessageW(w, WM_HSCROLL, SB_LEFT, 0);
+    SendMessageW(w, WM_VSCROLL, SB_TOP, 0);
+    wait(columnsFit, "final list columns after resize");
+    check(text(w,107)==L"192.168.0.022", "resize and maximize overwrote pending text");
+    checkComboPopup(GetDlgItem(w,101), 3);
+    checkComboPopup(GetDlgItem(w,125), 2);
+    SetDlgItemTextW(w,107,L"192.168.1.250");
+}
+
 void checkDialogButtons(HWND dialog, int dpi, std::initializer_list<int> ids);
-void exercise(HWND w) {
+void exercise(HWND w, bool subnetVisualOnly) {
     check(text(w,109)==L"连接" && GetMenuItemCount(GetMenu(w))==3, "Chinese startup and native menu");
     check(GetMenuItemCount(GetSubMenu(GetMenu(w), 0)) == 2, "settings menu items");
     for (int id : {103, 108, 117})
@@ -350,6 +662,11 @@ void exercise(HWND w) {
     GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST), &startupMonitor);
     check(std::abs(startup.left+startup.right-startupMonitor.rcWork.left-startupMonitor.rcWork.right)<=1 &&
           std::abs(startup.top+startup.bottom-startupMonitor.rcWork.top-startupMonitor.rcWork.bottom)<=1, "initial window center");
+    check(startup.left >= startupMonitor.rcWork.left && startup.top >= startupMonitor.rcWork.top &&
+          startup.right <= startupMonitor.rcWork.right && startup.bottom <= startupMonitor.rcWork.bottom,
+          "startup outside cursor monitor work area");
+    topologyTests();
+    movementTests(w,GetDpiForWindow(w));
     HWND list = GetDlgItem(w,106);
     for (int i = 0; i < 22; ++i) {
         LVITEMW row{}; row.mask = LVIF_TEXT; row.iItem = i; row.pszText = const_cast<wchar_t*>(L"test");
@@ -364,10 +681,15 @@ void exercise(HWND w) {
         for (int language : {500,501}) {
             SendMessageW(w,WM_COMMAND,language,0);
             checkLayout(w,list,dpi);
+            checkStatusUpdates(w,language==501);
+            resizeSweep(w,list,dpi);
             {
                 const auto suffix = std::to_wstring(dpi) + (language==500 ? L"-zh" : L"-en");
                 RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN|RDW_INVALIDATE);
-                if (screenshots) checkUncovered(w,suffix);
+                if (screenshots) {
+                    checkUncovered(w,suffix);
+                    checkSubnetBorder(w,dpi,language==501);
+                }
                 command(w,503);
                 HWND about{};
                 wait([&]{return (about=find(L"#32770",IDC_ABOUT_LINKS)) && !text(about,IDC_VERSION).empty();},"About DPI");
@@ -393,6 +715,7 @@ void exercise(HWND w) {
             }
         }
     }
+    if (subnetVisualOnly) return;
     copyDetails(w);
     viewportTests(w);
     check(!(GetWindowLongW(GetDlgItem(w,130),GWL_STYLE)&WS_VISIBLE) &&
@@ -427,7 +750,9 @@ void exercise(HWND w) {
     check(SendDlgItemMessageW(w, 100, CB_GETCOUNT, 0, 0) >= 0, "adapter refresh");
     SetWindowTextW(GetDlgItem(w, 107), L"bad-ip");
     SendMessageW(w, WM_COMMAND, 109, 0);
-    check(text(w, 112).find(L"IPv4") != std::wstring::npos, "invalid host error status");
+    wchar_t error[1024]{};
+    SendDlgItemMessageW(w,112,SB_GETTEXTW,1,reinterpret_cast<LPARAM>(error));
+    check(std::wstring_view(error).find(L"IPv4") != std::wstring_view::npos, "invalid host error status");
     SetWindowTextW(GetDlgItem(w, 107), L"192.168.1.250");
 }
 void checkDialogButtons(HWND dialog, int dpi, std::initializer_list<int> ids) {
@@ -566,7 +891,12 @@ void exerciseRestore(HWND owner, bool english, RestoreExit exit, int dpi = 0) {
 }
 
 }
-int main() {
+int main(int argc, char** argv) {
+    const bool subnetVisualOnly = argc == 2 && std::string_view(argv[1]) == "--subnet-visual";
+    if (subnetVisualOnly && (!screenshots || !*screenshots)) {
+        std::cerr << "Set E1682_SCREENSHOTS to record subnet border samples\n";
+        return 1;
+    }
     Winsock winsock;
     AboutActions actions;
     actions.check=[] {
@@ -583,7 +913,7 @@ int main() {
         HWND w{};
         try {
             wait([&]{return (w=find(L"E1682ConfigWindow",109))!=nullptr && text(w,109)==L"连接";},"window startup");
-            exercise(w);
+            exercise(w,subnetVisualOnly);
             passed=true;
         } catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; }
         if (auto dialog=find(L"#32770")) command(dialog,IDCANCEL);
@@ -591,6 +921,10 @@ int main() {
     });
     const auto result=runWindow(GetModuleHandleW(nullptr),screenshots ? SW_SHOWNOACTIVATE : SW_HIDE,false,nullptr,actions);
     tester.join();
+    if (passed && subnetVisualOnly) {
+        std::cout << "Custom subnet borders passed in six localized DPI layouts\n";
+        return result;
+    }
     if (passed) try {
         resources();
         HWND owner=CreateWindowExW(0,L"STATIC",L"",WS_OVERLAPPEDWINDOW,100,100,760,500,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);

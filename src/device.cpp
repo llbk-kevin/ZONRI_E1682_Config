@@ -1,4 +1,5 @@
 #include "device.hpp"
+#include "native.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -257,11 +258,20 @@ Binding TemporaryAddress::acquire(const Adapter& adapter, Subnet subnet, Ip excl
         row_.SuffixOrigin = IpSuffixOriginManual;
         row_.SkipAsSource = TRUE;
         row_.PreferredLifetime = row_.ValidLifetime = 120;
+        if (journal_) {
+            if (ConvertInterfaceIndexToLuid(row_.InterfaceIndex, &row_.InterfaceLuid) != NO_ERROR)
+                throw Failure{L"临时 IPv4 网卡已不可用 / Temporary IPv4 adapter unavailable"};
+            auto current = row_;
+            if (GetUnicastIpAddressEntry(&current) == NO_ERROR) continue;
+            recordTemporaryAddress(row_);
+        }
         auto error = CreateUnicastIpAddressEntry(&row_);
-        if (error == ERROR_OBJECT_ALREADY_EXISTS) continue;
-        if (error != NO_ERROR)
+        if (error != NO_ERROR) {
+            if (journal_) forgetTemporaryAddress(row_);
+            if (error == ERROR_OBJECT_ALREADY_EXISTS) continue;
             throw Failure{L"无法添加临时地址 / Cannot add temporary address (" +
                           std::to_wstring(error) + L") " + systemError(error)};
+        }
         owned_ = true;
         const auto deadline = Clock::now() + 5s;
         try {
@@ -301,7 +311,10 @@ void TemporaryAddress::renew() {
 void TemporaryAddress::release() noexcept {
     if (remote_) { service_->release(remote_); remote_ = 0; }
     if (owned_) {
-        DeleteUnicastIpAddressEntry(&row_);
+        const auto result = DeleteUnicastIpAddressEntry(&row_);
+        if (journal_ && (result == NO_ERROR || result == ERROR_NOT_FOUND || result == ERROR_FILE_NOT_FOUND)) {
+            try { forgetTemporaryAddress(row_); } catch (const Failure&) {}
+        }
         owned_ = false;
     }
 }
@@ -458,9 +471,9 @@ Info Connection::info(std::stop_token stop, std::chrono::milliseconds timeout) {
     send(command(0xa452, Bytes{0x13, 0xa4, 0xf1, 0xc5}), stop);
     return decodeInfo(receive(46, timeout, stop));
 }
-bool Connection::echo(std::stop_token stop) {
+bool Connection::echo(std::stop_token stop, std::chrono::milliseconds timeout) {
     send(command(0xa3d1, Bytes{0x7f}), stop);
-    return receive(8, 800ms, stop) == Bytes{0xaa, 0x55, 0x08, 0xf5, 0xfa, 0x80, 0x55, 0xaa};
+    return receive(8, timeout, stop) == Bytes{0xaa, 0x55, 0x08, 0xf5, 0xfa, 0x80, 0x55, 0xaa};
 }
 void Connection::restart(std::stop_token stop) {
     send(command(0xa4c0, Bytes{0x12, 0xa5, 0xf0, 0xce}), stop);

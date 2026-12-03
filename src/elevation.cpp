@@ -1,153 +1,362 @@
 #include "elevation.hpp"
+#include "native.hpp"
 #include <shellapi.h>
 #include <algorithm>
+#include <atomic>
+#include <utility>
 #include <cwchar>
 #include <memory>
+#include <thread>
 
 namespace e1682 {
 namespace {
-enum class Operation : DWORD { acquire, renew, release };
+enum class Operation : DWORD { startup, address, renewAddress, releaseAddress, capture, captureState, cancelCapture, pin, renewPin, releasePin, checkOwnedPin };
+constexpr auto serviceLost = L"网络权限助手已断开 / Privileged network helper disconnected";
+constexpr auto captureErrorText = L"ARP 抓包已占用 / ARP capture is busy";
+constexpr auto invalidRequest = L"网络资源请求无效 / Invalid network resource request";
+
+struct Handle {
+    HANDLE value{};
+    ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    explicit Handle(HANDLE handle) : value(handle) {}
+    HANDLE release() { return std::exchange(value, nullptr); }
+};
 std::wstring pipeName(DWORD pid) {
-    return L"\\\\.\\pipe\\E1682Config-IPv4-" + std::to_wstring(pid);
+    return L"\\\\.\\pipe\\E1682Config-Network-" + std::to_wstring(pid);
 }
-bool sameExecutable(DWORD pid) {
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return false;
+bool sameExecutable(HANDLE process) {
     wchar_t other[32768]{}, self[32768]{};
     DWORD size = static_cast<DWORD>(std::size(other));
-    const bool ok = QueryFullProcessImageNameW(process, 0, other, &size) &&
+    return QueryFullProcessImageNameW(process, 0, other, &size) &&
         GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self))) &&
         CompareStringOrdinal(self, -1, other, -1, TRUE) == CSTR_EQUAL;
-    CloseHandle(process);
-    return ok;
 }
 template<class T> bool transfer(HANDLE pipe, T& data, bool writing) {
     DWORD count{};
     return (writing ? WriteFile(pipe, &data, sizeof(data), &count, nullptr) :
                       ReadFile(pipe, &data, sizeof(data), &count, nullptr)) && count == sizeof(data);
 }
+bool pending(HANDLE pipe, DWORD& bytes) {
+    return PeekNamedPipe(pipe, nullptr, 0, nullptr, &bytes, nullptr) != FALSE;
 }
-struct ElevatedAddresses::Request {
+struct CaptureJob {
+    Binding binding{};
+    Ip ip{};
+    std::wstring error;
+    MacCandidates result{};
+    bool cancelled{};
+    std::atomic<bool> done{};
+    std::jthread worker;
+
+    CaptureJob(Binding source, Ip target, DWORD owner) : binding(source), ip(target), worker([this, owner](std::stop_token stop) {
+        try { result = NativeCapture().scan(binding, ip, stop, owner); }
+        catch (const Failure& failure) { error = failure.message; }
+        catch (const Cancelled&) { cancelled = true; }
+        catch (const std::exception&) { error = L"ARP 抓包处理失败 / ARP capture processing failed"; }
+        done.store(true, std::memory_order_release);
+    }) {}
+};
+struct PinSlot {
+    std::unique_ptr<NeighborPin> pin;
+    Clock::time_point expires{};
+    Binding binding{};
+    Endpoint endpoint{};
+};
+}
+struct ElevatedNetwork::Request {
     Operation operation{};
     unsigned slot{};
-    Binding adapter{};
+    Binding binding{};
     Subnet subnet{};
-    Ip excluded{};
+    Ip ip{};
+    Mac mac{};
+    std::uint16_t port{};
 };
-struct ElevatedAddresses::Reply {
+struct ElevatedNetwork::Reply {
     unsigned slot{};
     Binding binding{};
-    wchar_t error[256]{};
+    MacCandidates candidates{};
+    bool busy{}, cancelled{};
+    wchar_t error[192]{};
 };
 bool isElevated() {
-    HANDLE token{};
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    HANDLE raw{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return false;
+    Handle token(raw);
     TOKEN_ELEVATION elevation{};
     DWORD size{};
-    const bool result = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size)
-                        && elevation.TokenIsElevated;
-    CloseHandle(token);
-    return result;
+    return GetTokenInformation(token.value, TokenElevation, &elevation, sizeof(elevation), &size)
+           && elevation.TokenIsElevated;
 }
-bool ElevatedAddresses::request() {
+bool ElevatedNetwork::request() {
     const DWORD pid = GetCurrentProcessId();
-    const auto name = pipeName(pid);
-    pipe_ = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+    Handle pipe(CreateNamedPipeW(pipeName(pid).c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        1, sizeof(Reply), sizeof(Request), 0, nullptr);
-    if (pipe_ == INVALID_HANDLE_VALUE) return false;
-    wchar_t file[32768]{};
-    if (!GetModuleFileNameW(nullptr, file, static_cast<DWORD>(std::size(file)))) return false;
-    const auto args = L"--address-helper " + std::to_wstring(pid);
-    SHELLEXECUTEINFOW info{};
-    info.cbSize = sizeof(info);
-    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-    info.lpVerb = L"runas";
-    info.lpFile = file;
-    info.lpParameters = args.c_str();
-    info.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&info)) return false;
-    const DWORD child = GetProcessId(info.hProcess);
-    bool connected = false;
-    const auto deadline = Clock::now() + 5s;
-    while (Clock::now() < deadline && WaitForSingleObject(info.hProcess, 20) == WAIT_TIMEOUT) {
-        if (!ConnectNamedPipe(pipe_, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) continue;
-        ULONG client{};
-        if (GetNamedPipeClientProcessId(pipe_, &client) && client == child) {
-            DWORD mode = PIPE_READMODE_MESSAGE | PIPE_WAIT;
-            connected = SetNamedPipeHandleState(pipe_, &mode, nullptr, nullptr) != FALSE;
-            break;
-        }
-        DisconnectNamedPipe(pipe_);
+        1, 1024, 1024, 0, nullptr));
+    if (pipe.value == INVALID_HANDLE_VALUE) return false;
+    wchar_t image[32768]{};
+    const auto size = GetModuleFileNameW(nullptr, image, static_cast<DWORD>(std::size(image)));
+    if (!size || size == std::size(image)) return false;
+    const auto args = L"--network-helper " + std::to_wstring(pid);
+    Handle child(nullptr);
+    if (isElevated()) {
+        auto command = L"\"" + std::wstring(image) + L"\" " + args;
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION created{};
+        if (!CreateProcessW(image, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                            nullptr, nullptr, &startup, &created)) return false;
+        CloseHandle(created.hThread);
+        child.value = created.hProcess;
+    } else {
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.lpVerb = L"runas";
+        info.lpFile = image;
+        info.lpParameters = args.c_str();
+        info.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&info)) return false;
+        child.value = info.hProcess;
     }
-    CloseHandle(info.hProcess);
-    return connected;
+    const auto until = Clock::now() + 5s;
+    while (Clock::now() < until && WaitForSingleObject(child.value, 20) == WAIT_TIMEOUT) {
+        if (!ConnectNamedPipe(pipe.value, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) continue;
+        ULONG client{};
+        if (GetNamedPipeClientProcessId(pipe.value, &client) && client == GetProcessId(child.value)) {
+            pipe_ = pipe.release();
+            process_ = child.release();
+            try { exchange({Operation::startup}); }
+            catch (const Failure& failure) { startupIssue_ = failure.message; }
+            return pipe_ != INVALID_HANDLE_VALUE;
+        }
+        DisconnectNamedPipe(pipe.value);
+    }
+    return false;
 }
-ElevatedAddresses::~ElevatedAddresses() {
+ElevatedNetwork::~ElevatedNetwork() {
     if (pipe_ != INVALID_HANDLE_VALUE) CloseHandle(pipe_);
+    if (process_) CloseHandle(process_);
 }
-ElevatedAddresses::Reply ElevatedAddresses::exchange(const Request& request) {
-    std::lock_guard lock(mutex_);
+ElevatedNetwork::Reply ElevatedNetwork::exchange(const Request& request) {
+    std::scoped_lock lock(mutex_);
+    if (pipe_ == INVALID_HANDLE_VALUE) throw Failure{serviceLost};
     auto message = request;
     Reply reply{};
-    if (!transfer(pipe_, message, true) || !transfer(pipe_, reply, false))
-        throw Failure{L"临时地址服务已断开 / Temporary address service disconnected"};
-    if (*reply.error) throw Failure{reply.error};
-    return reply;
+    const auto until = Clock::now() + 7s;
+    if (transfer(pipe_, message, true)) {
+        DWORD bytes{};
+        while (pending(pipe_, bytes) && Clock::now() < until) {
+            if (bytes >= sizeof(Reply) && transfer(pipe_, reply, false)) {
+                if (*reply.error) throw Failure{reply.error};
+                return reply;
+            }
+            if (WaitForSingleObject(process_, 15) != WAIT_TIMEOUT) break;
+        }
+    }
+    // Once a request times out, a late reply must never be interpreted as a different operation.
+    CloseHandle(std::exchange(pipe_, INVALID_HANDLE_VALUE));
+    throw Failure{serviceLost};
 }
-Binding ElevatedAddresses::acquire(const Adapter& adapter, Subnet subnet, Ip excluded, unsigned& handle) {
-    auto reply = exchange({Operation::acquire, 0, adapter.binding, subnet, excluded});
+Binding ElevatedNetwork::acquire(const Adapter& adapter, Subnet subnet, Ip excluded, unsigned& handle) {
+    const auto reply = exchange({Operation::address, 0, adapter.binding, subnet, excluded});
     handle = reply.slot;
     return reply.binding;
 }
-void ElevatedAddresses::renew(unsigned handle) { exchange({Operation::renew, handle}); }
-void ElevatedAddresses::release(unsigned handle) noexcept {
-    try { exchange({Operation::release, handle}); } catch (...) {}
+void ElevatedNetwork::renew(unsigned handle) { exchange({Operation::renewAddress, handle}); }
+void ElevatedNetwork::release(unsigned handle) noexcept {
+    try { exchange({Operation::releaseAddress, handle}); } catch (...) {}
 }
-int serveAddressRequests(DWORD parent) {
-    if (!isElevated()) return 1;
-    HANDLE pipe = CreateFileW(pipeName(parent).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-        OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-    if (pipe == INVALID_HANDLE_VALUE) return 1;
-    ULONG server{};
-    if (!GetNamedPipeServerProcessId(pipe, &server) || server != parent || !sameExecutable(parent)) {
-        CloseHandle(pipe);
-        return 1;
+MacCandidates ElevatedNetwork::collect(Binding binding, Ip target, std::stop_token stop) {
+    if (stop.stop_requested()) throw Cancelled{};
+    exchange({Operation::capture, 0, binding, {}, target});
+    auto until = Clock::now() + 16s;
+    bool cancelling = false, timedOut = false;
+    for (;;) {
+        if ((stop.stop_requested() || Clock::now() >= until) && !cancelling) {
+            timedOut = !stop.stop_requested();
+            exchange({Operation::cancelCapture});
+            cancelling = true;
+            until = Clock::now() + 9s;
+        }
+        const auto reply = exchange({Operation::captureState});
+        if (!reply.busy || (cancelling && Clock::now() >= until)) {
+            if (timedOut) throw Failure{L"ARP 抓包超时 / ARP capture timed out"};
+            if (reply.cancelled || stop.stop_requested()) throw Cancelled{};
+            return reply.candidates;
+        }
+        std::this_thread::sleep_for(60ms);
     }
-    // Handles address leases only. Each slot can modify only an address created by this helper.
-    std::array<std::unique_ptr<TemporaryAddress>, 4> leases;
-    ElevatedAddresses::Request req{};
-    while (transfer(pipe, req, false)) {
-        ElevatedAddresses::Reply reply{};
+}
+unsigned ElevatedNetwork::pin(Binding binding, Endpoint endpoint, const Mac& mac) {
+    return exchange({Operation::pin, 0, binding, {}, endpoint.ip, mac, endpoint.port}).slot;
+}
+void ElevatedNetwork::checkPin(Binding binding, Endpoint endpoint, const Mac& mac, unsigned owned) {
+    if (owned) exchange({Operation::checkOwnedPin, owned, binding, {}, endpoint.ip, mac, endpoint.port});
+    else NetworkService::checkPin(binding, endpoint, mac);
+}
+void ElevatedNetwork::renewPin(unsigned handle) { exchange({Operation::renewPin, handle}); }
+void ElevatedNetwork::releasePin(unsigned handle) { exchange({Operation::releasePin, handle}); }
+
+int serveNetworkRequests(DWORD parent) {
+    if (!isElevated()) return 1;
+    Handle client(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parent));
+    if (!client.value || !sameExecutable(client.value)) return 1;
+    Handle pipe(CreateFileW(pipeName(parent).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+        OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
+    if (pipe.value == INVALID_HANDLE_VALUE) return 1;
+    ULONG server{};
+    DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+    if (!GetNamedPipeServerProcessId(pipe.value, &server) || server != parent ||
+        !SetNamedPipeHandleState(pipe.value, &mode, nullptr, nullptr)) return 1;
+    // The registry journal belongs to one helper. Other windows can fall back to TCP.
+    Handle single(CreateMutexW(nullptr, TRUE, L"Global\\E1682Config-NativeNetwork"));
+    const bool ownsJournal = single.value && GetLastError() != ERROR_ALREADY_EXISTS;
+    std::wstring neighborError, traceError;
+    if (ownsJournal) {
+        try { NeighborPin::recover(); } catch (const Failure& failure) { neighborError = failure.message; }
+        try { NativeCapture::recover(); } catch (const Failure& failure) { traceError = failure.message; }
+        try { recoverTemporaryAddresses(); } catch (const Failure& failure) {
+            if (neighborError.empty()) neighborError = failure.message;
+        }
+    } else {
+        neighborError = traceError = L"另一窗口正在管理本机网络资源 / Another window owns the local network resources";
+    }
+    std::array<std::unique_ptr<TemporaryAddress>, 8> addresses;
+    std::array<PinSlot, 4> pins;
+    std::unique_ptr<CaptureJob> capture;
+    auto handle = [](unsigned slot, auto& entries) -> decltype(auto) {
+        if (!slot || slot > entries.size()) throw Failure{invalidRequest};
+        return (entries[slot - 1]);
+    };
+    auto abortPin = [&](PinSlot& entry) {
+        try { abortOwnedTcp(parent, entry.binding, entry.endpoint); }
+        catch (const Failure& failure) { neighborError = failure.message; }
+        try { entry.pin->release(); }
+        catch (const Failure& failure) { neighborError = failure.message; }
+        entry.pin.reset();
+    };
+    while (WaitForSingleObject(client.value, 0) == WAIT_TIMEOUT) {
+        for (auto& entry : pins) {
+            if (entry.pin && Clock::now() >= entry.expires) abortPin(entry);
+        }
+        DWORD bytes{};
+        if (!pending(pipe.value, bytes)) break;
+        if (bytes < sizeof(ElevatedNetwork::Request)) {
+            std::this_thread::sleep_for(20ms);
+            continue;
+        }
+        ElevatedNetwork::Request req{};
+        if (!transfer(pipe.value, req, false)) break;
+        ElevatedNetwork::Reply reply{};
         try {
-            if (req.operation == Operation::acquire) {
+            switch (req.operation) {
+            case Operation::startup:
+                if (!neighborError.empty()) throw Failure{neighborError};
+                if (!traceError.empty()) throw Failure{traceError};
+                break;
+            case Operation::address: {
                 const auto available = adapters();
-                auto adapter = std::ranges::find_if(available, [&](const Adapter& item) {
-                    return item.binding.index == req.adapter.index && item.binding.source == req.adapter.source;
+                const auto adapter = std::ranges::find_if(available, [&](const Adapter& item) {
+                    return item.binding.index == req.binding.index && item.binding.source == req.binding.source;
                 });
-                auto slot = std::ranges::find_if(leases, [](const auto& lease) { return !lease; });
-                if (slot == leases.end() || adapter == available.end() ||
+                auto slot = std::ranges::find_if(addresses, [](const auto& lease) { return !lease; });
+                if (slot == addresses.end() || adapter == available.end() || !ownsJournal ||
                     req.subnet.prefix < 24 || req.subnet.prefix > 30 ||
                     (req.subnet.base & prefixMask(req.subnet.prefix)) != req.subnet.base ||
                     !validDeviceIp(req.subnet.first()))
-                    throw Failure{L"临时地址请求无效 / Invalid temporary address request"};
-                auto lease = std::make_unique<TemporaryAddress>();
-                reply.binding = lease->acquire(*adapter, req.subnet, req.excluded, {});
-                reply.slot = static_cast<unsigned>(slot - leases.begin() + 1);
+                    throw Failure{invalidRequest};
+                auto lease = std::make_unique<TemporaryAddress>(nullptr, true);
+                reply.binding = lease->acquire(*adapter, req.subnet, req.ip, {});
+                reply.slot = static_cast<unsigned>(slot - addresses.begin() + 1);
                 *slot = std::move(lease);
-            } else {
-                if (!req.slot || req.slot > leases.size() || !leases[req.slot-1])
-                    throw Failure{L"地址租期已结束 / Address lease expired"};
-                if (req.operation == Operation::release) leases[req.slot-1].reset();
-                else if (req.operation == Operation::renew) leases[req.slot-1]->renew();
-                else throw Failure{L"未知地址操作 / Unknown address operation"};
+                break;
             }
-        } catch (const Failure& e) {
-            std::wcsncpy(reply.error, e.message.c_str(), std::size(reply.error) - 1);
+            case Operation::releaseAddress:
+            case Operation::renewAddress: {
+                auto& entry = handle(req.slot, addresses);
+                if (!entry) throw Failure{L"地址租期已结束 / Address lease expired"};
+                if (req.operation == Operation::releaseAddress) entry.reset();
+                else entry->renew();
+                break;
+            }
+            case Operation::capture:
+                if (!traceError.empty()) throw Failure{traceError};
+                if (!neighborError.empty()) throw Failure{neighborError};
+                if (req.ip != factoryIp || capture) throw Failure{captureErrorText};
+                NeighborPin::check(req.binding, req.ip, parent);
+                capture = std::make_unique<CaptureJob>(req.binding, req.ip, parent);
+                break;
+            case Operation::captureState:
+                if (!capture) throw Failure{invalidRequest};
+                reply.busy = !capture->done.load(std::memory_order_acquire);
+                if (!reply.busy) {
+                    reply.candidates = capture->result;
+                    reply.cancelled = capture->cancelled;
+                    const auto error = std::move(capture->error);
+                    capture.reset();
+                    if (!error.empty()) throw Failure{error};
+                }
+                break;
+            case Operation::cancelCapture:
+                if (capture) capture->worker.request_stop();
+                break;
+            case Operation::pin: {
+                if (!neighborError.empty()) throw Failure{neighborError};
+                if (capture && !capture->done.load(std::memory_order_acquire) &&
+                    capture->binding.index == req.binding.index && capture->ip == req.ip)
+                    throw Failure{L"目标正在执行原生搜索 / Target native scan is still running"};
+                auto slot = std::ranges::find_if(pins, [](const auto& entry) { return !entry.pin; });
+                if (slot == pins.end() || !req.port) throw Failure{invalidRequest};
+                slot->pin = std::make_unique<NeighborPin>(req.binding, req.ip, req.mac, parent);
+                slot->expires = Clock::now() + 10s;
+                slot->binding = req.binding;
+                slot->endpoint = {req.ip, req.port};
+                reply.slot = static_cast<unsigned>(slot - pins.begin() + 1);
+                break;
+            }
+            case Operation::checkOwnedPin: {
+                if (!neighborError.empty()) throw Failure{neighborError};
+                auto& entry = handle(req.slot, pins);
+                if (!entry.pin || entry.binding.index != req.binding.index ||
+                    entry.endpoint.ip != req.ip || !req.port) throw Failure{invalidRequest};
+                entry.pin->verify();
+                NeighborPin::check(req.binding, req.ip, parent, true);
+                break;
+            }
+            case Operation::releasePin:
+            case Operation::renewPin: {
+                auto& entry = handle(req.slot, pins);
+                if (!entry.pin) throw Failure{L"临时邻居租期已结束 / Neighbor lease expired"};
+                if (req.operation == Operation::releasePin) {
+                    entry.pin->release();
+                    entry.pin.reset();
+                } else {
+                    entry.pin->verify();
+                    entry.expires = Clock::now() + 10s;
+                }
+                break;
+            }
+            default: throw Failure{invalidRequest};
+            }
+        } catch (const Failure& failure) {
+            std::wcsncpy(reply.error, failure.message.c_str(), std::size(reply.error) - 1);
+        } catch (const std::exception&) {
+            std::wcsncpy(reply.error, invalidRequest, std::size(reply.error) - 1);
         }
-        if (!transfer(pipe, reply, true)) break;
+        if (!transfer(pipe.value, reply, true)) break;
     }
-    CloseHandle(pipe);
+    // If the owner is alive but lost IPC, abort only its exact target sockets before releasing the pins.
+    for (auto& entry : pins) {
+        if (entry.pin && WaitForSingleObject(client.value, 0) == WAIT_TIMEOUT) abortPin(entry);
+        else entry.pin.reset();
+    }
+    if (capture) {
+        capture->worker.request_stop();
+        capture.reset();
+    }
     return 0;
 }
 }
