@@ -50,6 +50,7 @@ public static class E1682Smoke {
     [DllImport("kernel32.dll")] static extern bool VirtualFreeEx(IntPtr process, IntPtr address, UIntPtr size, uint freeType);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] output, UIntPtr size, out UIntPtr read);
+    [DllImport("kernel32.dll")] static extern bool WriteProcessMemory(IntPtr process, IntPtr address, byte[] data, UIntPtr size, out UIntPtr written);
     public static string StatusPart(IntPtr parent, int pane) {
         IntPtr status = GetDlgItem(parent, 112);
         if (status == IntPtr.Zero) return "";
@@ -97,19 +98,69 @@ public static class E1682Smoke {
     public static int ListCount(IntPtr parent) {
         return (int)Msg(GetDlgItem(parent,106),0x1004,IntPtr.Zero,IntPtr.Zero);
     }
-    public static void DoubleClickFirst(IntPtr parent) {
+    [StructLayout(LayoutKind.Sequential)] struct ListItem {
+        public uint mask;
+        public int item, subItem;
+        public uint state, stateMask;
+        public IntPtr text;
+        public int capacity, image;
+        public IntPtr param;
+        public int indent, groupId;
+        public uint columnCount;
+        public IntPtr columns, formats;
+        public int group;
+    }
+    public static string ResultText(IntPtr parent, int row, int column) {
         IntPtr list = GetDlgItem(parent,106);
-        // LVM_GETITEMPOSITION is a pointer-based message. Mouse hit-testing instead
-        // uses the actual list header height in this process-independent smoke test.
-        var header=Msg(list,0x101F,IntPtr.Zero,IntPtr.Zero);
+        uint id;
+        GetWindowThreadProcessId(list, out id);
+        IntPtr process = OpenProcess(0x38, false, id);
+        if (process == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        IntPtr buffer = IntPtr.Zero, itemStorage = IntPtr.Zero;
+        int itemBytes = Marshal.SizeOf(typeof(ListItem));
+        try {
+            buffer = VirtualAllocEx(process, IntPtr.Zero, (UIntPtr)512, 0x3000, 4);
+            if (buffer == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+            const int offset = 128;
+            var item = new ListItem { item = row, subItem = column, text = buffer + offset, capacity = (512 - offset) / 2 };
+            itemStorage = Marshal.AllocHGlobal(itemBytes);
+            Marshal.StructureToPtr(item, itemStorage, false);
+            var wire = new byte[itemBytes];
+            Marshal.Copy(itemStorage, wire, 0, itemBytes);
+            UIntPtr transferred;
+            if (!WriteProcessMemory(process, buffer, wire, (UIntPtr)itemBytes, out transferred))
+                throw new System.ComponentModel.Win32Exception();
+            int chars = (int)Msg(list, 0x1073, (IntPtr)row, buffer); // LVM_GETITEMTEXTW
+            if (chars == 0) return "";
+            var text = new byte[chars * 2];
+            if (!ReadProcessMemory(process, buffer + offset, text, (UIntPtr)text.Length, out transferred))
+                throw new System.ComponentModel.Win32Exception();
+            return Encoding.Unicode.GetString(text);
+        } finally {
+            if (itemStorage != IntPtr.Zero) Marshal.FreeHGlobal(itemStorage);
+            if (buffer != IntPtr.Zero) VirtualFreeEx(process, buffer, UIntPtr.Zero, 0x8000);
+            CloseHandle(process);
+        }
+    }
+    public static void DoubleClickFirst(IntPtr parent) { ClickResult(parent, 0, true); }
+    public static void ClickResult(IntPtr parent, int row, bool activate) {
+        IntPtr list = GetDlgItem(parent,106);
+        var header = Msg(list,0x101F,IntPtr.Zero,IntPtr.Zero);
         Rect rect;
         GetWindowRect(header,out rect);
-        int y=rect.bottom-rect.top+6;
-        var at=(IntPtr)((y<<16)|20);
-        PostMessage(list,0x0201,(IntPtr)1,at);
-        PostMessage(list,0x0202,IntPtr.Zero,at);
-        PostMessage(list,0x0203,(IntPtr)1,at);
-        PostMessage(list,0x0202,IntPtr.Zero,at);
+        int top = rect.bottom - rect.top;
+        // LVM_APPROXIMATEVIEWRECT yields the report's current, DPI-aware row pitch.
+        int four = Msg(list,0x1040,(IntPtr)4,(IntPtr)(-1)).ToInt32() >> 16;
+        int five = Msg(list,0x1040,(IntPtr)5,(IntPtr)(-1)).ToInt32() >> 16;
+        int pitch = five - four;
+        if (pitch < 6 && row > 0) throw new InvalidOperationException("Unable to measure list rows");
+        var at = (IntPtr)(((top + row * pitch + 6) << 16) | 20);
+        Msg(list,0x0201,(IntPtr)1,at);
+        Msg(list,0x0202,IntPtr.Zero,at);
+        if (activate) {
+            Msg(list,0x0203,(IntPtr)1,at);
+            Msg(list,0x0202,IntPtr.Zero,at);
+        }
     }
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window,out Rect rect);

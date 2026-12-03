@@ -82,20 +82,21 @@ void Session::state(Phase phase, std::wstring text) {
 }
 void Session::snapshot(const Info& info, Fields applied) {
     last_ = info;
+    Target target = active_;
+    target.adapter = sessionAdapter_;
+    target.expectedMac = info.network.mac;
     {
         std::scoped_lock lock(endpointMutex_);
-        Target target = active_;
-        target.adapter = sessionAdapter_;
-        target.expectedMac = info.network.mac;
         const bool unverifiedMove = pending_ && previous_ && pendingBoard_ &&
             previous_->endpoint != pending_->endpoint && target.endpoint == pending_->endpoint &&
             !verified(*pendingBoard_, info);
         if (unverifiedMove) verifiedHit_.reset();
-        else verifiedHit_ = Hit{std::move(target), info};
+        else verifiedHit_ = Hit{target, info};
     }
     Event event{};
     event.kind = EventKind::snapshot;
     event.info = info;
+    event.target = std::move(target);
     event.applied = applied;
     emit(std::move(event));
 }
@@ -612,6 +613,11 @@ void Session::finishRestart(std::stop_token stop) {
 }
 void Session::execute(const Job& job, std::stop_token stop) {
     if (job.action == Action::connect) {
+        if (online_ && pending_) {
+            state(Phase::restartPending, pendingStatus());
+            snapshot(*last_);
+            return;
+        }
         if (auto cleanup = disconnect(); !cleanup.empty()) throw Failure{cleanup};
         state(Phase::connecting, L"正在连接 / Connecting");
         // The board accepts one effective client. Give its previous probe or

@@ -2,6 +2,8 @@
 #include "native.hpp"
 #include "update.hpp"
 #include "version.h"
+#include "window.hpp"
+#include <commctrl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -336,8 +338,13 @@ public:
     std::atomic<bool> collecting{};
     std::wstring unavailable;
     bool stall{};
+    std::optional<Binding> probeBinding;
 
-    Binding acquire(const Adapter&, Subnet, Ip, unsigned&) override { throw std::runtime_error("unexpected IPv4 alias"); }
+    Binding acquire(const Adapter&, Subnet, Ip, unsigned& handle) override {
+        if (!probeBinding) throw std::runtime_error("unexpected IPv4 alias");
+        handle = 1;
+        return *probeBinding;
+    }
     void renew(unsigned) override {}
     void release(unsigned) noexcept override {}
     MacCandidates collect(Binding, Ip target, std::stop_token stop) override {
@@ -382,7 +389,8 @@ void nativeSessionTests() {
     }
     backend.candidates.size = static_cast<unsigned>(all.size());
     backend.candidates.unverified = 2;
-    auto map = [&](Connection& connection, Endpoint, Binding, std::stop_token stop) {
+    auto map = [&](Connection& connection, Endpoint endpoint, Binding, std::stop_token stop) {
+        if (endpoint.port != testPort) throw Failure{L"目标无法连接 / Target unreachable"};
         const auto selected = backend.selected.load();
         check(selected && selected <= boards.size(), "mock routes only a pinned peer");
         connection.open(boards[selected - 1]->endpoint(), {}, stop);
@@ -413,15 +421,25 @@ void nativeSessionTests() {
           "same IP is deferred while the selected board is connected");
     read = waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 3s);
     check(read.info->network.mac == all[1], "ongoing readback still uses the selected peer");
-    session.cancel();
-    waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::offline; }, 3s);
-    check(!backend.selected, "disconnect releases mapping");
-
+    selected.expectedMac = all[2];
+    session.submit(Job{Action::connect, selected});
+    read = waitEvent(session, [](const Event& e) { return e.info.has_value(); }, 4s);
+    check(read.info->network.mac == all[2] && read.target && read.target->expectedMac == all[2] &&
+          backend.selected == 3, "switch releases the old mapping and reports the new verified target");
     selected.expectedMac = all[5]; // Peer replies as a different board.
     session.submit(Job{Action::connect, selected});
     auto failure = waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::offline; }, 5s);
     check(failure.text.find(L"does not match") != std::wstring::npos && !backend.selected && !boards[5]->networkWrites(),
-          "identity mismatch blocks configuration and releases the mapping");
+          "switch on identity mismatch goes offline and releases the mapping");
+    selected.expectedMac = all[1];
+    session.submit(Job{Action::connect, selected});
+    waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::ready; }, 4s);
+    selected.endpoint.port = testPort + 1;
+    session.submit(Job{Action::connect, selected});
+    failure = waitEvent(session, [](const Event& e) { return e.kind == EventKind::state && e.phase == Phase::offline; }, 5s);
+    check(failure.text.find(L"unreachable") != std::wstring::npos && !backend.selected &&
+          failure.path == LinkPath::none && !boards[1]->networkWrites(),
+          "unreachable switch goes offline without reopening the original peer");
 
     for (const auto* cause : {L"系统 netsh 不可用 / System netsh unavailable",
                               L"提供程序不可用 / Provider unavailable",
@@ -450,6 +468,129 @@ void nativeSessionTests() {
 }
 
 
+void windowSwitchTests() {
+    TestNetwork helper;
+    helper.probeBinding = Binding{0, 0x7f000001};
+    Mock initial(MockMode::configuration), a(MockMode::configuration), b(MockMode::configuration);
+    const auto port = initial.endpoint().port;
+    const Endpoint unique{0xc0a801f7, port}, shared{factoryIp, port};
+    constexpr Mac initialMac{2,0,0,0,0,30}, aMac{2,0,0,0,0,31}, bMac{2,0,0,0,0,32};
+    initial.overrideNetwork(unique, initialMac);
+    a.overrideNetwork(shared, aMac);
+    b.overrideNetwork(shared, bMac);
+    helper.candidates.values[0] = aMac;
+    helper.candidates.values[1] = bMac;
+    helper.candidates.values[2] = {2,0,0,0,0,33};
+    helper.candidates.size = 3;
+    std::atomic<bool> aUnavailable{}, lastProbe{};
+    auto open = [&](Connection& connection, Endpoint endpoint, Binding, std::stop_token stop) {
+        if (endpoint == unique) {
+            connection.open(initial.endpoint(), {}, stop);
+            return;
+        }
+        if (endpoint == shared && helper.selected == 1) {
+            if (aUnavailable) throw Failure{L"模拟目标离线 / Simulated target offline"};
+            connection.open(a.endpoint(), {}, stop);
+            return;
+        }
+        if (endpoint == shared && helper.selected == 2) {
+            connection.open(b.endpoint(), {}, stop);
+            return;
+        }
+        if (endpoint == shared && helper.selected == 3) {
+            lastProbe = true;
+            pause(stop, 3s);
+        }
+        throw Failure{L"模拟目标离线 / Simulated target offline"};
+    };
+    HWND window{};
+    const DWORD uiThread = GetCurrentThreadId();
+    std::exception_ptr error;
+    auto wait = [](auto condition, const char* message, Clock::duration timeout = 5s) {
+        const auto deadline = Clock::now() + timeout;
+        for (; Clock::now() < deadline; pause({}, 15ms)) if (condition()) return;
+        throw std::runtime_error(message);
+    };
+    std::jthread driver([&] {
+        try {
+            wait([&] {
+                EnumThreadWindows(uiThread, [](HWND candidate, LPARAM param) -> BOOL {
+                    if (!GetDlgItem(candidate, 109)) return TRUE;
+                    *reinterpret_cast<HWND*>(param) = candidate;
+                    return FALSE;
+                }, reinterpret_cast<LPARAM>(&window));
+                return window != nullptr;
+            }, "start simulated switch window");
+            auto input = [&](int id, const std::wstring& value) { SetDlgItemTextW(window, id, value.c_str()); };
+            const auto text = [&](int id) {
+                wchar_t value[128]{};
+                GetDlgItemTextW(window,id,value,std::size(value));
+                return std::wstring(value);
+            };
+            const auto command = [&](int id, int code = 0) {
+                SendMessageW(window,WM_COMMAND,MAKEWPARAM(id,code),reinterpret_cast<LPARAM>(GetDlgItem(window,id)));
+            };
+            const auto status = [&](int pane) {
+                wchar_t value[1024]{};
+                SendDlgItemMessageW(window,112,SB_GETTEXTW,pane + 1,reinterpret_cast<LPARAM>(value));
+                return std::wstring(value);
+            };
+            HWND list = GetDlgItem(window,106);
+            const auto activate = [&](int row, bool keyboard = false) {
+                NMITEMACTIVATE note{};
+                note.hdr = {list,106,static_cast<UINT>(keyboard ? NM_RETURN : NM_DBLCLK)};
+                note.iItem = row;
+                if (keyboard) ListView_SetItemState(list,row,LVIS_SELECTED,LVIS_SELECTED);
+                SendMessageW(window,WM_NOTIFY,106,reinterpret_cast<LPARAM>(&note));
+            };
+            command(501);
+            input(107,formatIp(unique.ip));
+            input(108,std::to_wstring(port));
+            command(109);
+            wait([&]{return text(120)==formatHex(initialMac) && text(109)==L"Disconnect";},"initial TCP board");
+            SendDlgItemMessageW(window,101,CB_SETCURSEL,2,0);
+            command(101,CBN_SELCHANGE);
+            input(102,L"192.168.1.248/30");
+            input(103,std::to_wstring(port));
+            command(104);
+            wait([&]{return ListView_GetItemCount(list)==2 && lastProbe;}, "two results while search is active", 10s);
+            check(text(104)==L"Stop search" && text(120)==formatHex(initialMac),"scan and current readback overlap");
+            activate(1);
+            wait([&]{return text(120)==formatHex(bMac) && text(109)==L"Disconnect";},"switch during search");
+            check(ListView_GetItemCount(list)==2,"switch retains search rows");
+            const auto connected = b.connections();
+            activate(1);
+            check(text(109)==L"Disconnect" && b.connections()==connected,"same row keeps existing TCP link");
+            const auto currentRate = text(127);
+            input(127,L"62.5");
+            activate(0,true);
+            check(text(120)==formatHex(bMac) && text(127)==L"62.5" &&
+                  status(0).find(L"Apply the current device")!=std::wstring::npos,"edited form blocks keyboard switching");
+            input(127,currentRate);
+            aUnavailable = true;
+            activate(0,true);
+            check(text(109)==L"Connecting…" && text(120).empty() && text(144)==L"—",
+                  "switch clears old form while connecting");
+            wait([&]{return text(109)==L"Connect" && status(0).find(L"Simulated target offline")!=std::wstring::npos;},
+                 "failed switch returns to waiting");
+            check(text(107)==formatIp(shared.ip) && text(108)==std::to_wstring(port) &&
+                  text(120).empty() && text(127).empty() && text(144)==L"—" && status(3).empty() &&
+                  b.connections()==connected && !helper.selected,"failed switch retains target, leaves no old session or lease");
+            aUnavailable = false;
+            command(109);
+            wait([&]{return text(120)==formatHex(aMac) && text(109)==L"Disconnect";},"retry verifies the same MAC");
+            check(!a.networkWrites() && !b.networkWrites() && !initial.networkWrites(),"switch never writes configuration");
+        } catch (...) { error = std::current_exception(); }
+        if (window) PostMessageW(window,WM_CLOSE,0,0);
+        else PostThreadMessageW(uiThread,WM_QUIT,1,0);
+    });
+    AboutActions about{};
+    const int result = runWindow(GetModuleHandleW(nullptr),SW_HIDE,true,&helper,about,open);
+    driver.join();
+    if (error) std::rethrow_exception(error);
+    check(result==0 && !helper.selected,"test window releases active mapping");
+}
+
 void stagedNetworkReadback() {
     Mock mock(MockMode::stagedReadback);
     const auto original = mock.network();
@@ -471,6 +612,10 @@ void stagedNetworkReadback() {
     session.submit(Job{Action::network, {}, 0, changed, flag(Field::ip)});
     waitEvent(session, pending, 4s);
     check(mock.staged() == changed && mock.network() == original, "stage without activating the network");
+    const unsigned connections = mock.connections();
+    session.submit(Job{Action::connect, {changed.endpoint, {}, {}, original.mac}});
+    waitEvent(session, pending, 3s);
+    check(mock.connections() == connections && !mock.restarts(), "pending network settings retain the old session");
     const auto polled = waitEvent(session, [](const Event& event) { return event.info.has_value(); }, 3s);
     check(polled.info->network == original, "staged readback retains the active endpoint while polling");
     session.cancel();
@@ -951,6 +1096,7 @@ int main(int argc, char** argv) {
         };
         if (mode == "--native-session") nativeSessionTests();
         else if (mode == "--shared-factory") sharedFactoryTests();
+        else if (mode == "--window-switch") windowSwitchTests();
         else if (mode == "--hardware") {
             const auto port = argc > 3 ? std::stoul(argv[3]) : 6000u;
             check(port && port <= 65535, "invalid TCP port");

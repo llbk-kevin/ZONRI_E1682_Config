@@ -53,6 +53,7 @@ struct Event {
     Phase phase{};
     std::wstring text;
     std::optional<Info> info;
+    std::optional<Target> target;
     std::optional<Hit> hit;
     std::optional<Network> pending;
     std::optional<Network> previous;

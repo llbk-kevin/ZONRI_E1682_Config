@@ -64,7 +64,8 @@ std::vector<RECT> monitorWorkAreas() {
 }
 class Window {
 public:
-    Window(bool elevated, NetworkService* service, AboutActions& update) : elevated_(elevated), service_(service), update_(update) {
+    Window(bool elevated, NetworkService* service, AboutActions& update, Session::OpenDevice openDevice)
+        : elevated_(elevated), service_(service), update_(update), openDevice_(std::move(openDevice)) {
         if (service_) {
             const auto issue = service_->startupIssue();
             if (!issue.empty()) { statusText_ = issue; statusError_ = true; }
@@ -471,7 +472,8 @@ private:
         populateAdapters(preference(L"Adapter"), parseIp(preference(L"AdapterSource")).value_or(0), true);
         fontAndLayout(GetDpiForWindow(hwnd_));
         language();
-        session_ = std::make_unique<Session>(elevated_, [this] { PostMessageW(hwnd_, changed, 0, 0); }, service_);
+        session_ = std::make_unique<Session>(elevated_, [this] { PostMessageW(hwnd_, changed, 0, 0); },
+                                             service_, std::move(openDevice_));
         enable();
     }
     void fontAndLayout(UINT dpi, const RECT* suggested = nullptr) {
@@ -1105,6 +1107,10 @@ private:
             switch (event.kind) {
             case EventKind::state:
                 phase_ = event.phase;
+                if (phase_ == Phase::connecting || phase_ == Phase::offline || phase_ == Phase::restartPending)
+                    awaitingConnection_ = false;
+                if (phase_ == Phase::ready || phase_ == Phase::restartPending)
+                    retryTarget_.reset();
                 linkPath_ = event.path;
                 statusText_ = event.text;
                 statusError_ = (phase_ == Phase::offline &&
@@ -1123,13 +1129,10 @@ private:
                                 statusText_.find(L"mismatch") != std::wstring::npos ||
                                 statusText_.find(L"in use") != std::wstring::npos));
                 renderStatus();
-                if (phase_ == Phase::offline) {
-                    current_.reset();
-                    clearDirty();
-                    renderDeviceDetails();
-                }
+                if (phase_ == Phase::offline) clearDevice();
                 break;
             case EventKind::snapshot: {
+                if (awaitingConnection_) break; // A last poll can be queued before the connection starts.
                 SYSTEMTIME now{};
                 GetLocalTime(&now);
                 wchar_t clock[12]{};
@@ -1137,6 +1140,7 @@ private:
                 readTime_ = clock;
                 clearApplied(event.applied);
                 current_ = event.info;
+                currentTarget_ = event.target;
                 renderInfo(*current_);
                 break;
             }
@@ -1201,6 +1205,15 @@ private:
             if (id != range) InvalidateRect(control(id), nullptr, TRUE);
         dirty_.clear();
     }
+    void clearDevice() {
+        current_.reset();
+        currentTarget_.reset();
+        clearDirty();
+        renderDeviceDetails();
+        if (pending_) return;
+        for (int id : {newIp, newPort, gateway, mask, mac, rate}) set(id, L"");
+        choose(range, -1);
+    }
     bool matchesCurrent(int id) const {
         if (!current_) return false;
         const auto& net = pending_ ? *pending_ : current_->network;
@@ -1263,6 +1276,38 @@ private:
         renderProgress();
         session_->startScan(selected, *p, std::move(ranges), scanSettings_);
     }
+    void beginConnection(const Target& target) {
+        set(host, formatIp(target.endpoint.ip));
+        set(port, std::to_wstring(target.endpoint.port));
+        retryTarget_ = target.expectedMac ? std::optional{target} : std::nullopt;
+        awaitingConnection_ = true;
+        submit(Job{Action::connect, target}, Phase::connecting);
+        clearDevice();
+        linkPath_ = LinkPath::none;
+        statusText_ = L"正在连接 / Connecting";
+        statusError_ = false;
+        renderStatus();
+    }
+    void activateHit(int index) {
+        if (index < 0 || static_cast<std::size_t>(index) >= hits_.size()) return;
+        const auto& hit = hits_[index];
+        if (currentTarget_ && currentTarget_->endpoint == hit.target.endpoint &&
+            currentTarget_->expectedMac == hit.info.network.mac &&
+            (currentTarget_->adapter.key.empty() || currentTarget_->adapter.key == hit.target.adapter.key))
+            return;
+        if (phase_ == Phase::restartPending) {
+            showError(L"网络设置已暂存，请先重启生效再切换设备 / Restart to apply the staged network settings before switching devices");
+            return;
+        }
+        if (phase_ != Phase::offline && phase_ != Phase::ready) return;
+        if (!dirty_.empty()) {
+            showError(L"当前设备有未应用的修改，请先应用或恢复原值再切换设备 / Apply the current device's changes or restore their original values before switching devices");
+            return;
+        }
+        auto target = hit.target;
+        target.expectedMac = hit.info.network.mac;
+        beginConnection(target);
+    }
     void connectDevice() {
         const auto ip = parseIp(read(control(host)));
         const auto p = portNumber(read(control(port)));
@@ -1272,8 +1317,10 @@ private:
         }
         Target target{{*ip, *p}, {}, {}};
         const int hit = ListView_GetNextItem(control(results), -1, LVNI_SELECTED);
-        if (hit >= 0 && hits_[hit].target.endpoint == target.endpoint) {
+        if (hit >= 0 && static_cast<std::size_t>(hit) < hits_.size() && hits_[hit].target.endpoint == target.endpoint) {
             target = hits_[hit].target;
+        } else if (retryTarget_ && retryTarget_->endpoint == target.endpoint) {
+            target = *retryTarget_;
         } else {
             const int a = selection(adapter);
             if (a >= 0 && (elevated_ ||
@@ -1286,11 +1333,7 @@ private:
                 }
             }
         }
-        clearDirty();
-        set(host, formatIp(*ip));
-        set(port, std::to_wstring(*p));
-        Job job{Action::connect, target};
-        submit(job, Phase::connecting);
+        beginConnection(target);
     }
     void applyNetwork() {
         const auto ip = parseIp(read(control(newIp)));
@@ -1563,12 +1606,15 @@ private:
             if (note->idFrom == networkApply && note->code == NM_CUSTOMDRAW)
                 return drawRestartCue(*reinterpret_cast<NMCUSTOMDRAW*>(lparam));
             if (note->idFrom == results) {
-                if (note->code == LVN_ITEMCHANGED || note->code == NM_DBLCLK || note->code == NM_RETURN) {
+                if (note->code == NM_DBLCLK) {
+                    activateHit(reinterpret_cast<const NMITEMACTIVATE*>(lparam)->iItem);
+                } else if (note->code == NM_RETURN) {
+                    activateHit(ListView_GetNextItem(control(results), -1, LVNI_SELECTED));
+                } else if (note->code == LVN_ITEMCHANGED && phase_ == Phase::offline) {
                     const int index = ListView_GetNextItem(control(results), -1, LVNI_SELECTED);
-                    if (index >= 0 && static_cast<std::size_t>(index) < hits_.size() && phase_ == Phase::offline) {
+                    if (index >= 0 && static_cast<std::size_t>(index) < hits_.size()) {
                         set(host, formatIp(hits_[index].target.endpoint.ip));
                         set(port, std::to_wstring(hits_[index].target.endpoint.port));
-                        if (note->code == NM_DBLCLK || note->code == NM_RETURN) connectDevice();
                     }
                 } else if (note->code == NM_CUSTOMDRAW) {
                     auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lparam);
@@ -1655,17 +1701,19 @@ private:
     ScanSettings scanSettings_{};
     HMENU settingsMenu_{}, languageMenu_{}, helpMenu_{};
     AboutActions& update_;
+    Session::OpenDevice openDevice_;
     std::set<int> dirty_;
     ScanProgress progress_;
     std::wstring readTime_, statusText_{L"未连接 / Disconnected"};
     Phase phase_{Phase::offline};
-    bool cueVisible_{}, cueBright_{};
+    bool cueVisible_{}, cueBright_{}, awaitingConnection_{};
     bool applyingDpiBounds_{}, displayCheckPending_{};
     std::vector<RECT> workAreas_;
     std::vector<Item> items_;
     std::vector<Adapter> options_;
     std::vector<Hit> hits_;
     std::optional<Info> current_;
+    std::optional<Target> currentTarget_, retryTarget_;
     std::optional<Network> pending_, previous_;
     std::unique_ptr<Session> session_;
 };
@@ -1693,7 +1741,8 @@ std::optional<POINT> e1682::windowRecoveryOrigin(RECT outer, RECT caption, std::
     return POINT{centered.left, centered.top};
 }
 
-int e1682::runWindow(HINSTANCE instance, int show, bool elevated, NetworkService* service, AboutActions& update) {
+int e1682::runWindow(HINSTANCE instance, int show, bool elevated, NetworkService* service, AboutActions& update,
+                     Session::OpenDevice openDevice) {
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_LINK_CLASS | ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
     WNDCLASSEXW type{};
@@ -1707,7 +1756,7 @@ int e1682::runWindow(HINSTANCE instance, int show, bool elevated, NetworkService
     type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     type.lpszClassName = windowClass;
     if (!RegisterClassExW(&type)) return 1;
-    Window window(elevated, service, update);
+    Window window(elevated, service, update, std::move(openDevice));
     RECT rect{0, 0, MulDiv(baseWidth, dpi, 96), MulDiv(baseHeight, dpi, 96)};
     AdjustWindowRectExForDpi(&rect, WS_OVERLAPPEDWINDOW, TRUE, 0, dpi);
     POINT cursor{};
