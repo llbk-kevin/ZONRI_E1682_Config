@@ -20,6 +20,7 @@ function Open-Result([int]$Index, [switch]$Keyboard, [switch]$WhileScanning) {
     Require ($mac -match '^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$') "Missing MAC in row $Index"
     [E1682Smoke]::ClickResult($window,$Index,!$Keyboard)
     if ($Keyboard) {
+        Wait-Until { [E1682Smoke]::SelectedResult($window) -eq $Index } 'List selection for keyboard switch'
         Require ((Text 120) -ne $mac) 'Single click switched the board'
         [void][E1682Smoke]::Send($window,106,0x100,13,0)
         [void][E1682Smoke]::Send($window,106,0x101,13,0)

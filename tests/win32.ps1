@@ -142,6 +142,9 @@ public static class E1682Smoke {
             CloseHandle(process);
         }
     }
+    public static int SelectedResult(IntPtr parent) {
+        return (int)Msg(GetDlgItem(parent,106),0x100C,(IntPtr)(-1),(IntPtr)2); // LVM_GETNEXTITEM / LVNI_SELECTED
+    }
     public static void DoubleClickFirst(IntPtr parent) { ClickResult(parent, 0, true); }
     public static void ClickResult(IntPtr parent, int row, bool activate) {
         IntPtr list = GetDlgItem(parent,106);
@@ -155,11 +158,12 @@ public static class E1682Smoke {
         int pitch = five - four;
         if (pitch < 6 && row > 0) throw new InvalidOperationException("Unable to measure list rows");
         var at = (IntPtr)(((top + row * pitch + 6) << 16) | 20);
-        Msg(list,0x0201,(IntPtr)1,at);
-        Msg(list,0x0202,IntPtr.Zero,at);
+        // Queue both ends of each click before the native control starts its drag detection.
+        PostMessage(list,0x0201,(IntPtr)1,at);
+        PostMessage(list,0x0202,IntPtr.Zero,at);
         if (activate) {
-            Msg(list,0x0203,(IntPtr)1,at);
-            Msg(list,0x0202,IntPtr.Zero,at);
+            PostMessage(list,0x0203,(IntPtr)1,at);
+            PostMessage(list,0x0202,IntPtr.Zero,at);
         }
     }
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
