@@ -249,11 +249,16 @@ private:
     void renderProgress() {
         const auto& p = progress_;
         int active = scanning_ ? progressBar : progressStill;
-        ShowWindow(control(scanning_ ? progressStill : progressBar), SW_HIDE);
-        ShowWindow(control(active), SW_SHOWNOACTIVATE);
-        if (SendMessageW(control(active), PBM_GETRANGE, FALSE, 0) != (p.total ? p.total : 508))
-            SendMessageW(control(active), PBM_SETRANGE32, 0, p.total ? p.total : 508);
-        SendMessageW(control(active), PBM_SETPOS, p.checked, 0);
+        if (active != visibleProgress_) {
+            ShowWindow(control(scanning_ ? progressStill : progressBar), SW_HIDE);
+            ShowWindow(control(active), SW_SHOWNOACTIVATE);
+            visibleProgress_ = active;
+        }
+        const auto bar = control(active);
+        if (SendMessageW(bar, PBM_GETRANGE, FALSE, 0) != (p.total ? p.total : 508))
+            SendMessageW(bar, PBM_SETRANGE32, 0, p.total ? p.total : 508);
+        if (SendMessageW(bar, PBM_GETPOS, 0, 0) != p.checked)
+            SendMessageW(bar, PBM_SETPOS, p.checked, 0);
         auto label = p.stopped ? tr(L"已停止 / Stopped") : tr(L"已检查 / Checked");
         set(progressText, p.total ? label + L" " + std::to_wstring(p.checked) + L" / " +
             std::to_wstring(p.total) + L"     " + tr(L"发现 / Found") + L" " +
@@ -269,7 +274,15 @@ private:
             notes += tr(p.nativeNote);
         }
         setStatusPart(2, notes);
-        if (hits_.empty()) InvalidateRect(control(results), nullptr, TRUE);
+        const auto hint = tr(scanning_
+            ? L"正在搜索局域网中的 E1682 设备… / Searching for E1682 devices…"
+            : (p.total > 0
+                ? L"未发现设备，请检查网卡、网段或端口设置 / No devices found. Check the adapter, subnet, or port."
+                : L"点击“搜索”发现设备，双击结果即可连接 / Click Search to discover devices, then double-click a result to connect"));
+        if (emptyHint_ != hint) {
+            emptyHint_ = hint;
+            if (hits_.empty()) InvalidateRect(control(results), nullptr, TRUE);
+        }
     }
     int statusBarHeight() const {
         return footerHeight_;
@@ -1030,6 +1043,10 @@ private:
         }
         return CDRF_DODEFAULT;
     }
+    bool networkDirty() const {
+        return dirty_.contains(newIp) || dirty_.contains(newPort) || dirty_.contains(mask) ||
+               dirty_.contains(gateway) || dirty_.contains(mac);
+    }
     void enable() {
         const bool offline = phase_ == Phase::offline;
         const bool ready = phase_ == Phase::ready && current_.has_value();
@@ -1044,8 +1061,7 @@ private:
         for (int id : {newIp, newPort, gateway, mask, mac, restart, restore, range, rate, rangeApply, rateApply})
             EnableWindow(control(id), ready);
         const bool staged = phase_ == Phase::restartPending;
-        EnableWindow(control(networkApply), staged || (ready && (dirty_.contains(newIp) ||
-            dirty_.contains(newPort) || dirty_.contains(mask) || dirty_.contains(gateway) || dirty_.contains(mac))));
+        EnableWindow(control(networkApply), staged || (ready && networkDirty()));
         updateRestartCue();
         set(networkApply, tr(staged ? L"重启生效 / Restart to apply" : L"应用网络 / Apply network"));
     }
@@ -1112,6 +1128,10 @@ private:
         ListView_SetItemText(control(results), index, 3, identityText.data());
     }
     void events() {
+        const auto startingPhase = phase_;
+        const bool priorScanning = scanning_, priorStopping = stopping_;
+        const bool priorReady = current_.has_value(), priorNetworkDirty = networkDirty();
+        bool progressChanged = false;
         for (const auto& event : session_->drain()) {
             switch (event.kind) {
             case EventKind::state:
@@ -1195,11 +1215,13 @@ private:
                 progress_.found = static_cast<unsigned>(hits_.size());
                 scanning_ = !progress_.finished;
                 if (!scanning_) stopping_ = false;
-                renderProgress();
+                progressChanged = true;
                 break;
             }
         }
-        enable();
+        if (progressChanged) renderProgress();
+        if (startingPhase != phase_ || priorScanning != scanning_ || priorStopping != stopping_ ||
+            priorReady != current_.has_value() || priorNetworkDirty != networkDirty()) enable();
     }
     void clearApplied(Fields fields) {
         constexpr int ids[]{newIp, newPort, gateway, mask, mac, range, rate};
@@ -1648,18 +1670,12 @@ private:
                             area.top += hRect.bottom - hRect.top;
                         }
                         if (area.bottom > area.top + scale(8)) {
-                            const auto hint = tr(
-                                scanning_
-                                    ? L"正在搜索局域网中的 E1682 设备… / Searching for E1682 devices…"
-                                    : (progress_.total > 0
-                                        ? L"未发现设备，请检查网卡、网段或端口设置 / No devices found. Check the adapter, subnet, or port."
-                                        : L"点击“搜索”发现设备，双击结果即可连接 / Click Search to discover devices, then double-click a result to connect"));
                             HGDIOBJ oldFont = SelectObject(cd->nmcd.hdc, font_);
                             const int oldMode = SetBkMode(cd->nmcd.hdc, TRANSPARENT);
                             const COLORREF oldColor = SetTextColor(cd->nmcd.hdc,
                                 highContrast() ? GetSysColor(COLOR_GRAYTEXT) : RGB(120, 128, 138));
                             InflateRect(&area, -scale(16), -scale(8));
-                            DrawTextW(cd->nmcd.hdc, hint.c_str(), -1, &area,
+                            DrawTextW(cd->nmcd.hdc, emptyHint_.c_str(), -1, &area,
                                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                             SetTextColor(cd->nmcd.hdc, oldColor);
                             SetBkMode(cd->nmcd.hdc, oldMode);
@@ -1717,7 +1733,8 @@ private:
     Session::OpenDevice openDevice_;
     std::set<int> dirty_;
     ScanProgress progress_;
-    std::wstring readTime_, statusText_{L"未连接 / Disconnected"};
+    int visibleProgress_{};
+    std::wstring emptyHint_, readTime_, statusText_{L"未连接 / Disconnected"};
     Phase phase_{Phase::offline};
     bool cueVisible_{}, cueBright_{}, awaitingConnection_{};
     bool applyingDpiBounds_{}, displayCheckPending_{};

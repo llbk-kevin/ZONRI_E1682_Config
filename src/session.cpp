@@ -66,11 +66,13 @@ std::deque<Event> Session::drain() {
     return out;
 }
 void Session::emit(Event event) {
+    bool notify;
     {
         std::scoped_lock lock(mutex_);
+        notify = events_.empty();
         events_.push_back(std::move(event));
     }
-    notify_();
+    if (notify) notify_();
 }
 void Session::state(Phase phase, std::wstring text) {
     Event event{};
