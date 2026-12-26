@@ -524,7 +524,10 @@ private:
             SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, scale(300));
         }
         setWindowIcons(hwnd_, dpi_);
-        if (sizing_) openPreviewThemes();
+        if (sizing_) {
+            releasePreviewSurface();
+            openPreviewThemes();
+        }
         measureLayout();
         if (suggested) {
             applyingDpiBounds_ = true;
@@ -650,7 +653,7 @@ private:
         int contentWidthPx{}, contentHeightPx{};
         bool custom{};
     };
-    LayoutPlan computeLayout(RECT client, bool horizontal, bool vertical, bool clampScroll) {
+    LayoutPlan computeLayout(RECT client, bool horizontal, bool vertical) {
         LayoutPlan plan{};
         const int x = edge + inset;
         const int line = metrics_.line, titleHeight = metrics_.titleHeight, field = metrics_.field;
@@ -680,10 +683,7 @@ private:
         plan.contentHeightPx = scale(height);
         const LONG sx = horizontal ? std::clamp<LONG>(scroll_.x, 0, std::max<LONG>(0, plan.contentWidthPx - client.right)) : 0;
         const LONG sy = vertical ? std::clamp<LONG>(scroll_.y, 0, std::max<LONG>(0, plan.contentHeightPx - client.bottom)) : 0;
-        if (clampScroll) {
-            scroll_.x = sx;
-            scroll_.y = sy;
-        }
+        scroll_ = {sx, sy};
 
         const int right = width - x, mid = width / 2;
         const int col = mid - inset - x, rx = right - col;
@@ -822,10 +822,14 @@ private:
             const int capH = std::max<int>(previewCap_.cy, ((ch + 63) / 64) * 64);
             HBITMAP fresh = CreateCompatibleBitmap(refDC, capW, capH);
             if (!fresh) return false;
-            if (previewOldBmp_) SelectObject(previewDC_, previewOldBmp_);
+            const auto previous = SelectObject(previewDC_, fresh);
+            if (!previous || previous == HGDI_ERROR) {
+                DeleteObject(fresh);
+                return false;
+            }
             if (previewBmp_) DeleteObject(previewBmp_);
+            else previewOldBmp_ = previous;
             previewBmp_ = fresh;
-            previewOldBmp_ = SelectObject(previewDC_, previewBmp_);
             previewCap_ = {capW, capH};
             previewDirty_ = true;
         }
@@ -842,7 +846,7 @@ private:
         if (!client.right || !client.bottom) return;
         const bool horizontal = client.right < scale(minimum_.cx);
         const bool vertical = std::max<LONG>(0, client.bottom - statusBarHeight()) < scale(minimum_.cy);
-        previewPlan_ = computeLayout(client, horizontal, vertical, true);
+        previewPlan_ = computeLayout(client, horizontal, vertical);
     }
     void beginResize() {
         sizing_ = true;
@@ -855,14 +859,20 @@ private:
             HWND child = handles_[id];
             if (!child) continue;
             HRGN empty = CreateRectRgn(0, 0, 0, 0);
-            if (empty && SetWindowRgn(child, empty, FALSE)) masked_[id] = true;
-            else if (empty) DeleteObject(empty);
+            if (!empty || !SetWindowRgn(child, empty, FALSE)) {
+                if (empty) DeleteObject(empty);
+                endResize();
+                return;
+            }
+            masked_[id] = true;
         }
         lastPreviewPaint_.QuadPart = 0;
         updatePreviewLayout();
         previewDirty_ = true;
     }
     void endResize() {
+        // On a preview failure, use native layout until the next sizing gesture.
+        sizeLoop_ = false;
         if (!sizing_) return;
         sizing_ = false;
         closePreviewThemes();
@@ -994,6 +1004,25 @@ private:
             SetTextColor(dc, textColor);
             DrawTextW(dc, value, length, &textRect,
                       DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            if (focused) {
+                DWORD start{}, end{};
+                SendMessageW(editHwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+                SIZE prefix{}, selected{};
+                if (start < end && end <= static_cast<DWORD>(length) &&
+                    GetTextExtentPoint32W(dc, value, start, &prefix) &&
+                    GetTextExtentPoint32W(dc, value, end, &selected)) {
+                    RECT highlight{textRect.left + prefix.cx, textRect.top,
+                                   std::min(textRect.right, textRect.left + selected.cx), textRect.bottom};
+                    if (!IsRectEmpty(&highlight)) {
+                        FillRect(dc, &highlight, GetSysColorBrush(COLOR_HIGHLIGHT));
+                        const auto state = SaveDC(dc);
+                        IntersectClipRect(dc, highlight.left, highlight.top, highlight.right, highlight.bottom);
+                        SetTextColor(dc, GetSysColor(COLOR_HIGHLIGHTTEXT));
+                        DrawTextW(dc, value, length, &textRect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                        RestoreDC(dc, state);
+                    }
+                }
+            }
         }
     }
     void drawPreviewButton(HDC dc, int id, const RECT& rect, HWND focusedHwnd) const {
@@ -1287,18 +1316,19 @@ private:
         SetBkMode(dc, oldMode);
         SelectObject(dc, oldFont);
     }
-    void paintPreview(HDC targetDC) {
+    bool paintPreview(HDC targetDC) {
         RECT client{};
         GetClientRect(hwnd_, &client);
         const int cw = client.right, ch = client.bottom;
-        if (cw <= 0 || ch <= 0) return;
-        if (ensurePreviewSurface(targetDC, cw, ch) && previewDirty_) {
+        if (cw <= 0 || ch <= 0) return true;
+        if (!targetDC || !ensurePreviewSurface(targetDC, cw, ch)) return false;
+        if (previewDirty_) {
             renderPreview(previewDC_, cw, ch);
             previewDirty_ = false;
         }
-        if (previewDC_ && previewBmp_)
-            BitBlt(targetDC, 0, 0, cw, ch, previewDC_, 0, 0, SRCCOPY);
+        if (!BitBlt(targetDC, 0, 0, cw, ch, previewDC_, 0, 0, SRCCOPY)) return false;
         QueryPerformanceCounter(&lastPreviewPaint_);
+        return true;
     }
     void arrange() {
         if (arranging_ || !font_ || !control(rateApply) || IsIconic(hwnd_)) return;
@@ -1334,7 +1364,7 @@ private:
             SendDlgItemMessageW(hwnd_, statusBar, WM_SIZE, 0, 0);
             footerClient_ = {client.right, client.bottom};
         }
-        const LayoutPlan plan = computeLayout(client, horizontal, vertical, false);
+        const LayoutPlan plan = computeLayout(client, horizontal, vertical);
         if (plan.footerParts != footerParts_) {
             SendDlgItemMessageW(hwnd_, statusBar, SB_SETPARTS, plan.footerParts.size(), reinterpret_cast<LPARAM>(plan.footerParts.data()));
             if (footerParts_.back() != -1)
@@ -1359,9 +1389,7 @@ private:
         updateScroll(SB_HORZ, horizontal, plan.contentWidthPx, plan.viewport.right, scroll_.x);
         updateScroll(SB_VERT, vertical, plan.contentHeightPx, plan.viewport.bottom, scroll_.y);
 
-        const LayoutPlan positioned = (scroll_.x != 0 || scroll_.y != 0)
-            ? computeLayout(client, horizontal, vertical, true) : plan;
-        const bool custom = positioned.custom;
+        const bool custom = plan.custom;
         const bool customChanged = custom != customVisible_;
         if (customChanged && !custom) {
             for (int id : {cidrLabel, subnet}) {
@@ -1373,8 +1401,8 @@ private:
         std::array<Move, lastControl + 1> moves{};
         unsigned moveCount = 0;
         for (int id = 0; id <= lastControl; ++id) {
-            if (!positioned.rects[id]) continue;
-            const RECT& rect = *positioned.rects[id];
+            if (!plan.rects[id]) continue;
+            const RECT& rect = *plan.rects[id];
             auto& previous = placements_[id];
             if (previous && EqualRect(&*previous, &rect)) continue;
             moves[moveCount++] = {id, previous};
@@ -1393,24 +1421,24 @@ private:
             invalidateLine(rect.left, rect.top, rect.left + edgeWidth, rect.bottom);
             invalidateLine(rect.right - edgeWidth, rect.top, rect.right, rect.bottom);
         };
-        bool moveDivider = middleX_ != positioned.middleX;
+        bool moveDivider = middleX_ != plan.middleX;
         for (unsigned i = 0; i < std::size(frames_); ++i) {
-            if (!EqualRect(&positioned.frames[i], &frames_[i])) {
+            if (!EqualRect(&plan.frames[i], &frames_[i])) {
                 if (i == 1) {
                     if (!IsRectEmpty(&frames_[1]))
                         invalidateLine(middleX_, frames_[1].top, middleX_ + 1, frames_[1].bottom);
                     moveDivider = true;
                 }
                 invalidateOutline(frames_[i]);
-                invalidateOutline(positioned.frames[i]);
-                frames_[i] = positioned.frames[i];
-            } else if (i == 1 && middleX_ != positioned.middleX) {
+                invalidateOutline(plan.frames[i]);
+                frames_[i] = plan.frames[i];
+            } else if (i == 1 && middleX_ != plan.middleX) {
                 invalidateLine(middleX_, frames_[1].top, middleX_ + 1, frames_[1].bottom);
             }
         }
         if (moveDivider && !IsRectEmpty(&frames_[1]))
-            invalidateLine(positioned.middleX, frames_[1].top, positioned.middleX + 1, frames_[1].bottom);
-        middleX_ = positioned.middleX;
+            invalidateLine(plan.middleX, frames_[1].top, plan.middleX + 1, frames_[1].bottom);
+        middleX_ = plan.middleX;
 
         if (moveCount) {
             auto batch = BeginDeferWindowPos(moveCount);
@@ -1442,6 +1470,11 @@ private:
                     RedrawWindow(control(id), nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
                 }
             }
+            // Complete the first frame before a capture or the next input can observe half a row.
+            RECT filters{};
+            UnionRect(&filters, &*plan.rects[adapterLabel], &*plan.rects[searchPort]);
+            RedrawWindow(hwnd_, &filters, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME |
+                                                  RDW_ALLCHILDREN | RDW_UPDATENOW);
         }
         arranging_ = false;
     }
@@ -1995,7 +2028,6 @@ private:
         case WM_COMMAND: action(LOWORD(wparam), HIWORD(wparam)); return 0;
         case WM_ENTERSIZEMOVE: sizeLoop_ = true; return 0;
         case WM_EXITSIZEMOVE:
-            sizeLoop_ = false;
             endResize();
             if (displayCheckPending_) checkWorkAreas();
             return 0;
@@ -2003,7 +2035,6 @@ private:
             if (applyingDpiBounds_) return 0;
             if (sizing_ && (wparam == SIZE_MAXIMIZED || wparam == SIZE_MINIMIZED)) {
                 endResize();
-                arrange();
                 return 0;
             }
             if (sizeLoop_ && !sizing_ && !arranging_ && wparam == SIZE_RESTORED) {
@@ -2052,14 +2083,16 @@ private:
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(hwnd_, &paint);
-            if (sizing_) paintPreview(dc);
+            bool failed = false;
+            if (sizing_) failed = !paintPreview(dc);
             else paintSections(dc);
             EndPaint(hwnd_, &paint);
+            if (failed) endResize();
             return 0;
         }
         case WM_PRINTCLIENT:
             if (sizing_) {
-                paintPreview(reinterpret_cast<HDC>(wparam));
+                if (!paintPreview(reinterpret_cast<HDC>(wparam))) endResize();
                 return 0;
             }
             DefWindowProcW(hwnd_, message, wparam, lparam);

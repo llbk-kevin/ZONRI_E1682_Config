@@ -610,6 +610,7 @@ void resizeSweep(HWND w, HWND list, int dpi) {
     SetFocus(GetDlgItem(w, 107));
     const bool focusInitiallySet = GetFocus() == GetDlgItem(w, 107);
     AttachThreadInput(GetCurrentThreadId(), uiThread, FALSE);
+    SendDlgItemMessageW(w,107,EM_SETSEL,0,3);
 
     constexpr int watched[]{100, 101, 106, 107, 109, 112, 125};
     RECT starting[std::size(watched)]{};
@@ -639,10 +640,28 @@ void resizeSweep(HWND w, HWND list, int dpi) {
         check(client.right > 0 && client.bottom > 0, "preview client area");
         HDC screenDC = GetDC(nullptr);
         HDC memDC = CreateCompatibleDC(screenDC);
-        HBITMAP bmp = CreateCompatibleBitmap(screenDC, client.right, client.bottom);
-        check(memDC && bmp, "preview verify surface");
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), client.right, -client.bottom, 1, 32, BI_RGB};
+        void* surface{};
+        HBITMAP bmp = CreateDIBSection(screenDC,&info,DIB_RGB_COLORS,&surface,nullptr,0);
+        check(memDC && bmp && surface, "preview verify surface");
         HGDIOBJ old = SelectObject(memDC, bmp);
         check(PrintWindow(w, memDC, PW_CLIENTONLY) != FALSE, "PrintWindow preview render");
+        GdiFlush();
+        // PrintWindow can succeed for a blank frame. Inspect both ends of the actual preview.
+        const auto* pixels = static_cast<const DWORD*>(surface);
+        const auto count = [&](int top, int bottom, auto matches) {
+            return std::count_if(pixels + top * client.right, pixels + bottom * client.right, matches);
+        };
+        const auto dark = [](DWORD p) {return (p & 0xff) < 150 && ((p >> 8) & 0xff) < 150 && ((p >> 16) & 0xff) < 150;};
+        check(count(0,MulDiv(100,dpi,96),dark) > 60 &&
+              count(client.bottom-MulDiv(19,dpi,96),client.bottom,dark) > 10, "blank preview controls or status");
+        if (focusInitiallySet && size.cx == 960) {
+            const auto c = GetSysColor(COLOR_HIGHLIGHT);
+            const auto highlight = RGB(GetBValue(c),GetGValue(c),GetRValue(c));
+            check(count(client.bottom/3,client.bottom,[&](DWORD p) {return (p & 0xffffff) == highlight;}) > 40,
+                  "missing selection in focused edit preview");
+        }
         SelectObject(memDC, old);
         DeleteObject(bmp);
         DeleteDC(memDC);
@@ -655,6 +674,16 @@ void resizeSweep(HWND w, HWND list, int dpi) {
     SendMessageW(w, WM_EXITSIZEMOVE, 0, 0);
     for (int id : watched)
         check(GetWindowRgn(GetDlgItem(w,id),region) != NULLREGION, "native child still clipped after sizing");
+    check(SendDlgItemMessageW(w,107,EM_GETSEL,0,0) == MAKELONG(0,3), "selection lost on release");
+    // A missing drawing target must restore all children immediately, even before the gesture ends.
+    SendMessageW(w,WM_ENTERSIZEMOVE,0,0);
+    resize(940,715);
+    check(GetWindowRgn(GetDlgItem(w,107),region) == NULLREGION,"could not enter second preview");
+    SendMessageW(w,WM_PRINTCLIENT,0,PRF_CLIENT);
+    resize(970,730);
+    for (int id : watched)
+        check(GetWindowRgn(GetDlgItem(w,id),region) != NULLREGION, "preview failure left native control clipped");
+    SendMessageW(w,WM_EXITSIZEMOVE,0,0);
     DeleteObject(region);
     checkStatusBar(w, dpi);
     const auto running = bounds(GetDlgItem(w,130)), idle = bounds(GetDlgItem(w,136));
