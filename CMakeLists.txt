@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(E1682Config VERSION 0.4.0 LANGUAGES CXX RC)
+project(E1682Config VERSION 0.4.1 LANGUAGES CXX RC)
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "E1682Config requires a 64-bit Windows target")
 endif()
@@ -14,7 +14,11 @@ target_link_libraries(e1682 PUBLIC ws2_32 iphlpapi winhttp advapi32)
 target_include_directories(e1682 PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 add_library(e1682_ui STATIC src/window.cpp src/dialogs.cpp src/session.cpp)
 target_link_libraries(e1682_ui PUBLIC e1682 comctl32 shell32 advapi32 gdi32 uxtheme)
-set_property(SOURCE src/app.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/e1682.ico")
+# windres 不会跟踪 RT_MANIFEST 等二进制资源引用。模板变化后同步重编主程序和测试的资源。
+set_property(SOURCE src/app.rc APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/e1682.ico"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/app.manifest"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/version.h")
 add_executable(E1682Config WIN32 src/main.cpp src/elevation.cpp src/app.rc)
 set(E1682_PORTABLE_NAME "E1682Config-v${PROJECT_VERSION}")
 target_link_libraries(E1682Config PRIVATE e1682_ui)
@@ -73,7 +77,7 @@ if(BUILD_TESTING)
     add_executable(device_tests tests/device_tests.cpp src/app.rc)
     target_link_libraries(device_tests PRIVATE e1682_ui)
     add_executable(window_tests tests/window_tests.cpp src/app.rc)
-    target_link_libraries(window_tests PRIVATE e1682_ui ole32)
+    target_link_libraries(window_tests PRIVATE e1682_ui)
     if(MINGW)
         target_link_options(native_tests PRIVATE -static)
         target_link_options(window_tests PRIVATE -static)
@@ -87,6 +91,7 @@ if(BUILD_TESTING)
     add_test(NAME packaging COMMAND "${CMAKE_COMMAND}"
         "-DBUILD_DIR=${CMAKE_BINARY_DIR}" "-DCONFIG=$<CONFIG>"
         "-DPORTABLE_NAME=${E1682_PORTABLE_NAME}" "-DSOURCE_EXE=$<TARGET_FILE:E1682Config>"
+        "-DCHECK_WINDRES=${MINGW}"
         -P "${CMAKE_SOURCE_DIR}/tests/packaging.cmake")
     add_test(NAME device_tests COMMAND device_tests)
     add_test(NAME native_session COMMAND device_tests --native-session)
@@ -96,5 +101,7 @@ if(BUILD_TESTING)
     add_test(NAME window_switch COMMAND device_tests --window-switch)
     set_tests_properties(window_switch PROPERTIES TIMEOUT 35)
     add_test(NAME window_tests COMMAND window_tests)
+    add_test(NAME window_clipboard COMMAND window_tests --clipboard)
+    set_tests_properties(window_clipboard PROPERTIES TIMEOUT 20)
     set_tests_properties(device_tests window_tests PROPERTIES TIMEOUT 90)
 endif()

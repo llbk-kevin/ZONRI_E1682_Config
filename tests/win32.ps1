@@ -145,8 +145,8 @@ public static class E1682Smoke {
     public static int SelectedResult(IntPtr parent) {
         return (int)Msg(GetDlgItem(parent,106),0x100C,(IntPtr)(-1),(IntPtr)2); // LVM_GETNEXTITEM / LVNI_SELECTED
     }
-    public static void DoubleClickFirst(IntPtr parent) { ClickResult(parent, 0, true); }
     public static void ClickResult(IntPtr parent, int row, bool activate) {
+        if (row < 0 || row >= ListCount(parent)) throw new ArgumentOutOfRangeException("row");
         IntPtr list = GetDlgItem(parent,106);
         var header = Msg(list,0x101F,IntPtr.Zero,IntPtr.Zero);
         Rect rect;

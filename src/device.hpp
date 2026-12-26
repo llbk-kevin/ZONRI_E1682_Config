@@ -110,6 +110,26 @@ public:
     virtual void releasePin(unsigned handle) = 0;
 };
 
+// All candidate checks share a deadline, leaving the helper time to clean up and reply.
+inline constexpr auto addressDetectionBudget = 5s;
+template<class Probe>
+Binding selectTemporaryAddress(const Adapter& adapter, Subnet subnet, Ip excluded,
+                               std::stop_token stop, Probe probe,
+                               Clock::time_point deadline = Clock::now() + addressDetectionBudget) {
+    unsigned attempts{};
+    for (Ip ip = subnet.last(); ip && ip >= subnet.first() && attempts < 4; --ip) {
+        if (stop.stop_requested()) throw Cancelled{};
+        if (Clock::now() >= deadline) break;
+        if (!validDeviceIp(ip) || ip == excluded || ip == adapter.binding.source) continue;
+        ++attempts;
+        if (probe(ip,deadline)) return {adapter.binding.index,ip};
+    }
+    if (stop.stop_requested()) throw Cancelled{};
+    if (Clock::now() >= deadline)
+        throw Failure{L"临时地址冲突检测超时 / Temporary address detection timed out"};
+    throw Failure{L"临时地址候选均不可用 / No available temporary address"};
+}
+
 class TemporaryAddress {
 public:
     explicit TemporaryAddress(NetworkService* service = nullptr, bool journal = false) : service_(service), journal_(journal) {}
@@ -149,7 +169,7 @@ public:
     Info info(std::stop_token stop, std::chrono::milliseconds timeout = 1500ms);
     bool echo(std::stop_token stop, std::chrono::milliseconds timeout = 800ms);
     void restart(std::stop_token stop);
-    Info applyAdc(bool range, std::uint16_t value, std::stop_token stop);
+    Info applyAdc(bool range, std::uint16_t value, const Network& expected, std::stop_token stop);
 private:
     void ready(bool write, Clock::time_point deadline, std::stop_token stop);
     Bytes receive(std::size_t size, std::chrono::milliseconds timeout, std::stop_token stop);

@@ -2,6 +2,8 @@ param(
     [int]$Rounds = 5,
     [Parameter(Mandatory=$true)]
     [string]$DeviceIp,
+    [ValidateRange(1,65535)][int]$DevicePort = 6000,
+    [string]$AdapterIp,
     [string]$Exe
 )
 $ErrorActionPreference='Stop'
@@ -21,6 +23,8 @@ try {
     $window=[E1682Smoke]::Find($app.Id)
     Click 501
     Wait-Until {(Text 109) -eq 'Connect'} 'English menu'
+    Set-TestAdapter $AdapterIp
+    Field 103 "$DevicePort"
     [E1682Smoke]::Select($window,101,1)
     for ($round=1; $round -le $Rounds; $round++) {
         foreach ($preset in @(@(16,42),@(48,14))) {
@@ -44,9 +48,12 @@ try {
                 $button=Text 104
                 $elapsed=$timer.Elapsed.TotalMilliseconds
                 $latency+=($elapsed-$before)
-                if ($null -eq $first -and $button -eq 'Stop search' -and [E1682Smoke]::ListCount($window) -gt 0) {
-                    $first=$elapsed
-                    [E1682Smoke]::DoubleClickFirst($window)
+                if ($null -eq $first -and $button -eq 'Stop search') {
+                    $row=Find-TestEndpoint $DeviceIp $DevicePort
+                    if ($row -ge 0) {
+                        $first=$elapsed
+                        [E1682Smoke]::ClickResult($window,$row,$true)
+                    }
                 }
                 if ((Status-Part 0) -eq 'Connected' -and (Text 107) -eq $DeviceIp) {
                     $connected=$true

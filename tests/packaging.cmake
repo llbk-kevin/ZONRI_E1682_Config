@@ -1,4 +1,13 @@
 # 在构建目录验证重复安装及旧文件清理，避免修改正式 dist。
+if(CHECK_WINDRES)
+    # LLVM-MinGW 按原字节嵌入清单。允许其他链接器合并或重新编码 XML。
+    file(READ "${BUILD_DIR}/generated/app.manifest" manifest HEX)
+    file(READ "${SOURCE_EXE}" executable HEX)
+    string(FIND "${executable}" "${manifest}" embedded)
+    if(embedded EQUAL -1 OR manifest STREQUAL "")
+        message(FATAL_ERROR "EXE does not contain the current generated app.manifest")
+    endif()
+endif()
 set(prefix "${BUILD_DIR}/Testing/portable-install")
 file(MAKE_DIRECTORY "${prefix}")
 file(WRITE "${prefix}/E1682Config.exe" "legacy")

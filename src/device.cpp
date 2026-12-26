@@ -241,15 +241,14 @@ Binding TemporaryAddress::acquire(const Adapter& adapter, Subnet subnet, Ip excl
     release();
     cancelled(stop);
     if (service_) {
-        auto binding = service_->acquire(adapter, subnet, excluded, remote_);
+        Binding binding{};
+        try { binding = service_->acquire(adapter, subnet, excluded, remote_); }
+        catch (const Failure&) { cancelled(stop); throw; }
         nextRenewal_ = Clock::now() + 45s;
         if (stop.stop_requested()) { release(); throw Cancelled{}; }
         return binding;
     }
-    for (Ip candidate = subnet.last(); candidate >= subnet.first(); --candidate) {
-        cancelled(stop);
-        if (!validDeviceIp(candidate) || candidate == excluded || candidate == adapter.binding.source)
-            continue;
+    return selectTemporaryAddress(adapter, subnet, excluded, stop, [&](Ip candidate, Clock::time_point deadline) {
         InitializeUnicastIpAddressEntry(&row_);
         row_.InterfaceIndex = adapter.binding.index;
         row_.Address.Ipv4 = address(candidate);
@@ -262,38 +261,37 @@ Binding TemporaryAddress::acquire(const Adapter& adapter, Subnet subnet, Ip excl
             if (ConvertInterfaceIndexToLuid(row_.InterfaceIndex, &row_.InterfaceLuid) != NO_ERROR)
                 throw Failure{L"临时 IPv4 网卡已不可用 / Temporary IPv4 adapter unavailable"};
             auto current = row_;
-            if (GetUnicastIpAddressEntry(&current) == NO_ERROR) continue;
+            if (GetUnicastIpAddressEntry(&current) == NO_ERROR) return false;
             recordTemporaryAddress(row_);
         }
         auto error = CreateUnicastIpAddressEntry(&row_);
         if (error != NO_ERROR) {
             if (journal_) forgetTemporaryAddress(row_);
-            if (error == ERROR_OBJECT_ALREADY_EXISTS) continue;
+            if (error == ERROR_OBJECT_ALREADY_EXISTS) return false;
             throw Failure{L"无法添加临时地址 / Cannot add temporary address (" +
                           std::to_wstring(error) + L") " + systemError(error)};
         }
         owned_ = true;
-        const auto deadline = Clock::now() + 5s;
         try {
             while (Clock::now() < deadline) {
+                cancelled(stop);
                 auto state = row_;
                 if (GetUnicastIpAddressEntry(&state) != NO_ERROR) break;
                 if (state.DadState == IpDadStatePreferred) {
                     nextRenewal_ = Clock::now() + 45s;
-                    return {adapter.binding.index, candidate};
+                    return true;
                 }
                 if (state.DadState == IpDadStateDuplicate || state.DadState == IpDadStateInvalid)
                     break;
-                pause(stop, 100ms);
+                pause(stop, std::min(100ms, std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now())));
             }
         } catch (...) {
             release();
             throw;
         }
         release();
-        if (subnet.last() - candidate >= 3) break;
-    }
-    throw Failure{L"临时地址冲突或检测超时 / Temporary address conflict or detection timeout"};
+        return false;
+    });
 }
 void TemporaryAddress::renew() {
     if (Clock::now() < nextRenewal_) return;
@@ -479,7 +477,7 @@ void Connection::restart(std::stop_token stop) {
     send(command(0xa4c0, Bytes{0x12, 0xa5, 0xf0, 0xce}), stop);
     close();
 }
-Info Connection::applyAdc(bool range, std::uint16_t value, std::stop_token stop) {
+Info Connection::applyAdc(bool range, std::uint16_t value, const Network& expected, std::stop_token stop) {
     if ((range && value != 1 && value != 2) || (!range && value < 650))
         throw Failure{L"量程或采样率无效 / Invalid range or sample rate"};
     auto set = [&](std::uint8_t save) {
@@ -488,16 +486,22 @@ Info Connection::applyAdc(bool range, std::uint16_t value, std::stop_token stop)
         data.push_back(save);
         send(command(range ? 0xa3e2 : 0xa3d0, data), stop);
     };
+    // Check the two replies the protocol already needs. Do not write Flash on a mismatched first reply.
+    const auto verify = [&](bool saved) {
+        const auto current = info(stop);
+        if (current.network.endpoint != expected.endpoint || current.network.mac != expected.mac)
+            throw Failure{saved ? L"保存后 MAC 或地址不符，结果待确认 / MAC or endpoint changed after save; result unverified"
+                                : L"即时回读 MAC 或地址不符，未发送保存 / MAC or endpoint changed; save not sent"};
+        if ((range ? current.range : current.divider) != value)
+            throw Failure{saved ? L"保存后读回不符 / Readback after save did not match"
+                                : L"即时读回与请求不符 / Applied value did not match readback"};
+        return current;
+    };
     set(1);
     pause(stop, 100ms);
-    auto readback = info(stop);
-    if ((range ? readback.range : readback.divider) != value)
-        throw Failure{L"即时读回与请求不符 / Applied value did not match readback"};
+    verify(false);
     set(2);
     pause(stop, 800ms);
-    readback = info(stop);
-    if ((range ? readback.range : readback.divider) != value)
-        throw Failure{L"保存后读回不符 / Readback after save did not match"};
-    return readback;
+    return verify(true);
 }
 }

@@ -145,7 +145,8 @@ ElevatedNetwork::Reply ElevatedNetwork::exchange(const Request& request) {
     if (pipe_ == INVALID_HANDLE_VALUE) throw Failure{serviceLost};
     auto message = request;
     Reply reply{};
-    const auto until = Clock::now() + 7s;
+    constexpr auto responseBudget = addressDetectionBudget + 2s;
+    const auto until = Clock::now() + responseBudget;
     if (transfer(pipe_, message, true)) {
         DWORD bytes{};
         while (pending(pipe_, bytes) && Clock::now() < until) {
@@ -158,6 +159,8 @@ ElevatedNetwork::Reply ElevatedNetwork::exchange(const Request& request) {
     }
     // Once a request times out, a late reply must never be interpreted as a different operation.
     CloseHandle(std::exchange(pipe_, INVALID_HANDLE_VALUE));
+    if (Clock::now() >= until && WaitForSingleObject(process_,0) == WAIT_TIMEOUT)
+        throw Failure{L"网络权限助手响应超时 / Privileged network helper timed out"};
     throw Failure{serviceLost};
 }
 Binding ElevatedNetwork::acquire(const Adapter& adapter, Subnet subnet, Ip excluded, unsigned& handle) {

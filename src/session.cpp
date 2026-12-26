@@ -162,7 +162,9 @@ Info Session::readTarget(const Target& target, std::stop_token stop) {
             (info.network.mac == original.mac || (target.directed && pin_) || target.endpoint.ip != factoryIp))
             info.network = original;
     }
-    if (target.expectedMac && (info.network.mac != *target.expectedMac || info.network.endpoint != target.endpoint))
+    // Manual connections do not know the MAC until the first verified reply.
+    if (info.network.endpoint != target.endpoint ||
+        (target.expectedMac && info.network.mac != *target.expectedMac))
         throw Failure{identityMismatch};
     return info;
 }
@@ -350,13 +352,17 @@ void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet>
                                         lease.renew();
                                         const auto interval = std::chrono::milliseconds(settings.intervalMs);
                                         // Serialize the actual connect call. Waiting for the handshake stays concurrent.
-                                        try { connected = probe.startOpen({ip, port}, binding, stop); }
+                                        try {
+                                            if (!openDevice_) connected = probe.startOpen({ip, port}, binding, stop);
+                                        }
                                         catch (...) { nextStart = Clock::now() + interval; throw; }
                                         nextStart = Clock::now() + interval;
                                     }
                                 }
                                 if (claimed) {
-                                    if (!connected) probe.finishOpen(stop, 650ms);
+                                    // Injected transports complete the whole handshake outside the pacing lock.
+                                    if (openDevice_) openDevice_(probe, {ip, port}, binding, stop);
+                                    else if (!connected) probe.finishOpen(stop, 650ms);
                                     auto info = probe.info(stop, 750ms);
                                     if (info.network.endpoint == Endpoint{ip, port} && probe.echo(stop))
                                         found = info;
@@ -689,7 +695,7 @@ void Session::execute(const Job& job, std::stop_token stop) {
     }
     state(Phase::busy, L"正在应用设置 / Applying settings");
     if (job.action == Action::range || job.action == Action::rate) {
-        snapshot(connection_.applyAdc(job.action == Action::range, job.value, stop));
+        snapshot(connection_.applyAdc(job.action == Action::range, job.value, last_->network, stop));
         state(Phase::ready, L"已应用并发送上电保存 / Applied and sent for startup save");
         return;
     }
@@ -861,7 +867,7 @@ void Session::restore(Fields fields, std::stop_token stop) {
         }
         const auto adc = [&](Field field, bool range, std::uint16_t value) {
             mayHaveWritten = true;
-            auto readback = connection_.applyAdc(range, value, stop);
+            auto readback = connection_.applyAdc(range, value, current.network, stop);
             if (!matchesBoard(before, readback, current.network.mac) || readback.boot != before.boot ||
                 readback.network.endpoint != active_.endpoint)
                 throw Failure{identityMismatch};

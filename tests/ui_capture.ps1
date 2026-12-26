@@ -2,6 +2,8 @@ param(
     [Parameter(Mandatory=$true)][string]$OutputDirectory,
     [string]$Exe,
     [string]$DeviceIp,
+    [ValidateRange(1,65535)][int]$DevicePort = 6000,
+    [string]$AdapterIp,
     [switch]$VerifySearchStatus,
     [switch]$CancelVerification
 )
@@ -120,6 +122,8 @@ try {
     if (!$app.WaitForInputIdle(6000)) { throw 'Startup timed out' }
     Wait-Until { [E1682Smoke]::Find($app.Id) -ne [IntPtr]::Zero } 'Main window missing' 20
     $window = [E1682Smoke]::Find($app.Id)
+    Set-TestAdapter $AdapterIp
+    Field 103 "$DevicePort"
     $adapter = [E1682Smoke]::GetDlgItem($window,100)
     $scope = [E1682Smoke]::GetDlgItem($window,101)
     [E1682Capture]::Reveal($window,$adapter)
@@ -156,13 +160,15 @@ try {
         Write-Output "Stable geometry through native verification and $suffix with $(Text 131)"
     }
     if ($DeviceIp) {
+        # Use a settled list for the guide. Keep the live search sequence above for native checks.
+        if (!$VerifySearchStatus) { [E1682Smoke]::Select($window,101,1) }
+        $idleSearch = Text 104
         Click 104
-        Wait-Until { [E1682Smoke]::ListCount($window) -gt 0 } 'No discovery result' 25
-        # Select by address to avoid configuring a different device from the first row.
-        Field 107 $DeviceIp
-        Click 109
+        Wait-Until { (Find-TestEndpoint $DeviceIp $DevicePort) -ge 0 } 'Target not found' 25
+        [E1682Smoke]::ClickResult($window,(Find-TestEndpoint $DeviceIp $DevicePort),$true)
         Wait-Until { (Text 116) -eq $DeviceIp -and (Text 120) -ne '' } 'Board readback failed' 12
         Wait-Until { [E1682Smoke]::IsWindowEnabled([E1682Smoke]::GetDlgItem($window,134)) } 'Board controls not ready'
+        Wait-Until { (Text 104) -eq $idleSearch } 'Search did not finish before capture' 45
         Start-Sleep -Milliseconds 200
         [E1682Capture]::Save($window,(Join-Path $folder 'main-zh.png'))
         Click 134

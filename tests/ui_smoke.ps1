@@ -4,18 +4,25 @@ param(
     [string]$AlternateIp,
     [switch]$VerifyRangeRestore,
     [switch]$RequestElevation,
-    [int]$DevicePort = 6000,
+    [ValidateRange(1,65535)][int]$DevicePort = 6000,
+    [string]$AdapterIp,
+    [string]$DeviceMac,
     [string]$Exe
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot "win32.ps1")
 $Exe = Resolve-E1682Executable $Exe
 function Check-ConnectedSearch {
+    $active = Text 107
     [E1682Smoke]::Select($window,101,1)
     Click 104
-    Wait-Until { (Text 104) -eq 'Stop search' -and [E1682Smoke]::ListCount($window) -ge 1 } 'Live board missing during rescan'
+    Wait-Until { (Text 104) -eq 'Stop search' -and (Find-TestEndpoint $active $DevicePort $originalMac) -ge 0 } 'Live board missing during rescan'
     Wait-Until { (Text 104) -eq 'Search' -and (Text 131) -match '254 / 254' } 'Local subnet scan did not complete' 35
-    if ((Text 131) -notmatch 'Found\s+1$' -or [E1682Smoke]::ListCount($window) -ne 1) { throw 'Live board count differs from list' }
+    $count = [E1682Smoke]::ListCount($window)
+    $matchesBoard = @(for ($i=0; $i -lt $count; ++$i) {
+        if ([E1682Smoke]::ResultText($window,$i,1) -eq $originalMac) { $i }
+    })
+    if ((Text 131) -notmatch "Found\s+$count$" -or $matchesBoard.Count -ne 1) { throw 'Live board count differs from list' }
     Write-Output ("Connected rescan: " + (Text 131))
 }
 $cueErrors = [Collections.Generic.List[string]]::new()
@@ -34,6 +41,7 @@ function Check-Cue([bool]$Pending) {
     }
 }
 function Apply-Address([string]$Address) {
+    if ((Text 120) -ne $originalMac) {throw 'Unexpected MAC before migration'}
     Write-Output "Staging network destination $Address"
     Field 116 $Address
     Click 122
@@ -53,7 +61,7 @@ function Apply-Address([string]$Address) {
     Wait-Until { (Text 107) -eq $Address } 'Manual target did not switch immediately'
     Wait-Until { (Status-Part 0) -match 'verified after restart' } 'Restart verification failed' 30
     Check-Cue $false
-    if ((Text 116) -ne $Address -or (Text 108) -ne (Text 117)) { throw 'Form and connection endpoint differ' }
+    if ((Text 116) -ne $Address -or (Text 108) -ne (Text 117) -or (Text 120) -ne $originalMac) { throw 'Form or MAC differs after restart' }
 }
 $launch = @{FilePath=(Resolve-Path -LiteralPath $Exe).Path; WindowStyle='Hidden'; PassThru=$true}
 if (!$RequestElevation) { $launch.ArgumentList='--standard-user' }
@@ -69,14 +77,17 @@ try {
     if ([E1682Smoke]::GetMenuItemCount([E1682Smoke]::GetMenu($window)) -ne 3) { throw 'Native menu missing' }
     Click 501
     Wait-Until { (Text 109) -eq 'Connect' } 'Language menu failed'
+    Set-TestAdapter $AdapterIp
+    Field 103 "$DevicePort"
     Click 104
-    Wait-Until { [E1682Smoke]::ListCount($window) -gt 0 } 'No device found' 25
+    Wait-Until { (Find-TestEndpoint $DeviceIp $DevicePort $DeviceMac) -ge 0 } 'Requested device not found' 25
     if ((Text 104) -ne 'Stop search') { throw 'First result arrived after scan had finished' }
     Write-Output "Opening discovered endpoint"
-    [E1682Smoke]::DoubleClickFirst($window)
+    [E1682Smoke]::ClickResult($window,(Find-TestEndpoint $DeviceIp $DevicePort $DeviceMac),$true)
     Wait-Until { (Status-Part 0) -eq 'Connected' } 'Double-click during search failed'
     if ((Text 109) -ne 'Disconnect') { throw 'Connection toggle did not switch to Disconnect' }
     if ((Text 107) -ne $DeviceIp -or (Text 108) -ne [string]$DevicePort) { throw 'Unexpected hardware target' }
+    if ($DeviceMac -and (Text 120) -ne $DeviceMac) { throw 'Unexpected hardware MAC' }
     $originalValue = Text 116
     Field 116 'invalid'
     Click 122
@@ -125,6 +136,15 @@ try {
     Click 109
     Wait-Until { (Status-Part 0) -eq 'Connected' } 'Padded manual connection failed'
     if ((Text 107) -ne $DeviceIp -or (Text 116) -ne $DeviceIp) { throw 'Canonical endpoint mismatch' }
+    if ((Text 120) -ne $originalMac) {throw 'Manual connection selected another board'}
+    [E1682Smoke]::Select($window,101,2)
+    $prefix = if (([int]$DeviceIp.Split('.')[3] % 4) -in 1,2) {30} else {24}
+    $hosts = if ($prefix -eq 30) {2} else {254}
+    Field 102 "$padded/$prefix"
+    Click 104
+    Wait-Until { (Text 104) -eq 'Search' -and (Text 131) -match "$hosts / $hosts\s" -and
+                 (Find-TestEndpoint $DeviceIp $DevicePort $originalMac) -ge 0 } 'Custom scan failed' 35
+    Write-Output ("Custom scan: " + (Text 131))
     Check-ConnectedSearch
     Click 134
     Wait-Until { [E1682Smoke]::Dialog($app.Id,620) -ne [IntPtr]::Zero } 'Restore dialog did not open'
@@ -151,7 +171,9 @@ try {
             Check-ConnectedSearch
             Click 109
             Wait-Until { (Status-Part 0) -match 'Disconnected' } 'Disconnect at new IP failed'
-            [E1682Smoke]::DoubleClickFirst($window)
+            $row = Find-TestEndpoint $AlternateIp $DevicePort $originalMac
+            if ($row -lt 0) {throw 'Migrated result missing'}
+            [E1682Smoke]::ClickResult($window,$row,$true)
             Wait-Until { (Status-Part 0) -eq 'Connected' -and (Text 107) -eq $AlternateIp } 'Result retained stale IP'
         } finally {
             if ((Text 107) -eq $AlternateIp) {

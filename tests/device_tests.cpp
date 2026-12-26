@@ -59,7 +59,10 @@ void codec() {
     expectFailure([&] { decodeInfo(std::span{frame}.first(11)); });
 }
 
-enum class MockMode { normal, badHeader, timeout, drops, configuration, failRate, networkRefresh, stagedReadback, dropMac, loseMacRead, dropNetwork };
+enum class MockMode {
+    normal, badHeader, timeout, drops, configuration, failRate, networkRefresh, stagedReadback,
+    dropMac, loseMacRead, dropNetwork, wrongMacOnApply, wrongPortAfterSave
+};
 class Mock {
 public:
     explicit Mock(MockMode mode = MockMode::normal) : mode_(mode) {
@@ -158,6 +161,8 @@ private:
                         response[40] = static_cast<std::uint8_t>(divider_);
                         response[41] = static_cast<std::uint8_t>(divider_ >> 8);
                         if (mode_ == MockMode::badHeader) response[0] = 0x55;
+                        if (mode_ == MockMode::wrongMacOnApply && range_ == 1) response[36] ^= 1;
+                        if (mode_ == MockMode::wrongPortAfterSave && saves_) response[21] ^= 1;
                         reply(client, response, true);
                         break;
                     }
@@ -231,12 +236,14 @@ void transport() {
         Connection client;
         client.open(mock.endpoint(), {}, idle.get_token());
         if (mode == MockMode::normal) {
-            check(client.info(idle.get_token()).id == Id{0x26, 0x20, 0, 0x14}, "fragmented read");
+            const auto initial = client.info(idle.get_token());
+            check(initial.id == Id{0x26, 0x20, 0, 0x14}, "fragmented read");
             check(client.echo(idle.get_token()), "validated echo");
-            check(client.applyAdc(true, 1, idle.get_token()).range == 1 && mock.saves() == 1,
+            check(client.applyAdc(true, 1, initial.network, idle.get_token()).range == 1 && mock.saves() == 1,
                   "readback and flash command");
-            check(client.applyAdc(false, *parseRate(L"123"), idle.get_token()).divider == 1057 && mock.saves() == 2,
+            check(client.applyAdc(false, *parseRate(L"123"), initial.network, idle.get_token()).divider == 1057 && mock.saves() == 2,
                   "rounded sample rate readback and flash command");
+            check(mock.reads() == 5, "ADC changes added an extra read");
         } else {
             expectFailure([&] { client.info(idle.get_token(), 250ms); });
         }
@@ -389,10 +396,15 @@ void nativeSessionTests() {
     }
     backend.candidates.size = static_cast<unsigned>(all.size());
     backend.candidates.unverified = 2;
+    std::atomic<unsigned> ordinary{};
     auto map = [&](Connection& connection, Endpoint endpoint, Binding, std::stop_token stop) {
         if (endpoint.port != testPort) throw Failure{L"目标无法连接 / Target unreachable"};
         const auto selected = backend.selected.load();
-        check(selected && selected <= boards.size(), "mock routes only a pinned peer");
+        if (!selected) {
+            ++ordinary;
+            throw Failure{L"模拟普通 TCP 超时 / Simulated ordinary TCP timeout"};
+        }
+        check(selected <= boards.size(), "mock routes only a pinned peer");
         connection.open(boards[selected - 1]->endpoint(), {}, stop);
     };
     constexpr Subnet narrow{factoryIp, 32}; // Exercise the isolated production endpoint.
@@ -407,7 +419,7 @@ void nativeSessionTests() {
         }
         return e.kind == EventKind::progress && e.progress.finished;
     }, 13s);
-    check(done.progress.checked == 1 && done.progress.total == 1 && done.progress.found == 5 &&
+    check(ordinary == 1 && done.progress.checked == 1 && done.progress.total == 1 && done.progress.found == 5 &&
           verified.size() == 5 && done.progress.nativeNote.find(L"5") != std::wstring::npos && !backend.selected,
           "five verified boards, deduplication and bounded rejection of five other candidates");
 
@@ -441,23 +453,28 @@ void nativeSessionTests() {
           failure.path == LinkPath::none && !boards[1]->networkWrites(),
           "unreachable switch goes offline without reopening the original peer");
 
+    // Even the successful TCP fallback uses a loopback socket. Never probe the physical factory IP.
+    auto ordinaryBoard = [&](Connection& c, Endpoint ep, Binding, std::stop_token stop) {
+        if (ep != Endpoint{factoryIp, testPort}) throw Failure{L"Unexpected test endpoint"};
+        c.open(boards.front()->endpoint(), {}, stop);
+    };
     for (const auto* cause : {L"系统 netsh 不可用 / System netsh unavailable",
                               L"提供程序不可用 / Provider unavailable",
                               L"Windows ETW/TDH 组件不可用 / Windows ETW/TDH components unavailable",
                               L"网络权限助手已断开 / Privileged network helper disconnected"}) {
         TestNetwork unavailable;
         unavailable.unavailable = cause;
-        Session fallback(true, [] {}, &unavailable);
+        Session fallback(true, [] {}, &unavailable, ordinaryBoard);
         fallback.startScan({}, testPort, {narrow});
         done = waitEvent(fallback, [](const Event& e) { return e.kind == EventKind::progress && e.progress.finished; }, 4s);
-        check(done.progress.checked == 1 &&
+        check(done.progress.checked == 1 && done.progress.found == 1 &&
               done.progress.nativeNote.find(std::wstring(cause).substr(std::wstring(cause).find(L" / ") + 3)) != std::wstring::npos,
               "optional native capability failure keeps ordinary TCP progress and diagnostic");
     }
 
     TestNetwork slow;
     slow.stall = true;
-    Session stopped(true, [] {}, &slow);
+    Session stopped(true, [] {}, &slow, ordinaryBoard);
     stopped.startScan({}, testPort, {narrow});
     const auto end = Clock::now() + 4s;
     while (!slow.collecting && Clock::now() < end) pause({}, 20ms);
@@ -872,6 +889,37 @@ void updateTests() {
           ScanSettings{64,1000}.valid() && !ScanSettings{0,42}.valid(), "search parameter boundaries");
 }
 void worker() {
+    for (auto mode : {MockMode::wrongMacOnApply, MockMode::wrongPortAfterSave}) {
+        Mock mock(mode);
+        Session session(false, [] {});
+        session.submit(Job{Action::connect, {mock.endpoint()}});
+        waitEvent(session, [](const Event& e) {return e.kind == EventKind::state && e.phase == Phase::ready;}, 2s);
+        const bool saved = mode == MockMode::wrongPortAfterSave;
+        Job job{saved ? Action::rate : Action::range};
+        job.value = saved ? 13000 : 1;
+        session.submit(job);
+        const auto result = waitEvent(session, [](const Event& e) {
+            return e.kind == EventKind::state && (e.phase == Phase::offline || e.phase == Phase::ready);
+        }, 4s);
+        check(result.phase == Phase::offline && mock.saves() == (saved ? 1u : 0u) &&
+              result.text.find(saved ? L"result unverified" : L"save not sent") != std::wstring::npos,
+              "ADC mismatch saved to Flash or reported success");
+    }
+    for (bool wrongIp : {true, false}) {
+        Mock mock;
+        auto advertised = mock.endpoint();
+        if (wrongIp) advertised.ip = 0x7f000002;
+        else advertised.port = advertised.port == 6000 ? 6001 : 6000;
+        mock.overrideNetwork(advertised, mock.network().mac);
+        Session session(false, [] {});
+        session.submit(Job{Action::connect, {mock.endpoint()}});
+        const auto result = waitEvent(session, [](const Event& e) {
+            return e.info || (e.kind == EventKind::state && (e.phase == Phase::offline || e.phase == Phase::ready));
+        }, 3s);
+        check(!result.info && result.phase == Phase::offline &&
+              result.text.find(L"endpoint") != std::wstring::npos && mock.reads() == 1,
+              "first manual read accepted an unexpected IP or port");
+    }
     {
         Mock mock;
         Session session(false, [] {});
@@ -953,8 +1001,8 @@ void hardware(Endpoint original) {
             if (!connected) pause({}, 900ms);
         }
         check(connected, "cannot locate board to restore it");
-        client.applyAdc(true, baseline.range, {});
-        client.applyAdc(false, baseline.divider, {});
+        client.applyAdc(true, baseline.range, updated.network, {});
+        client.applyAdc(false, baseline.divider, updated.network, {});
         client.send(networkCommand(baseline.network), {});
         pause({}, 850ms);
         const auto boot = updated.boot;
@@ -975,8 +1023,8 @@ void hardware(Endpoint original) {
         std::cout << "restored original port, network and ADC settings; boot count " << updated.boot << '\n';
     };
     try {
-        check(client.applyAdc(true, range, {}).range == range, "apply hardware range");
-        check(client.applyAdc(false, divider, {}).divider == divider, "apply hardware rate");
+        check(client.applyAdc(true, range, baseline.network, {}).range == range, "apply hardware range");
+        check(client.applyAdc(false, divider, baseline.network, {}).divider == divider, "apply hardware rate");
         auto network = baseline.network;
         network.endpoint = alternate;
         client.send(networkCommand(network), {});

@@ -4,8 +4,48 @@
 
 using namespace e1682;
 
+// Exercise address selection without creating an IPv4 alias or depending on Windows DAD timing.
+static void temporaryAddressTests() {
+    const Adapter adapter{{7,0xc0a801fd}, L"Test", 24};
+    constexpr Subnet subnet{0xc0a80100,24};
+    const auto end = Clock::now()+addressDetectionBudget;
+    unsigned attempts{};
+    const auto result = selectTemporaryAddress(adapter,subnet,subnet.last(),{},[&](Ip ip, auto deadline) {
+        if (ip != subnet.last()-2-attempts || deadline!=end)
+            throw std::runtime_error("address selection reused an excluded IP or extended its deadline");
+        return ++attempts==4;
+    }, end);
+    if (attempts!=4 || result.index!=7 || result.source!=subnet.last()-5)
+        throw std::runtime_error("fourth address should be usable");
+
+    for (bool expired : {false,true}) {
+        attempts = 0;
+        try {
+            selectTemporaryAddress(adapter,subnet,0,{},[&](Ip, auto) { ++attempts; return false; },
+                                   expired ? Clock::now() : end);
+            throw std::runtime_error("address selection accepted an unavailable candidate");
+        } catch (const Failure& error) {
+            if (attempts!=(expired?0u:4u) || (error.message.find(L"timed out")!=std::wstring::npos)!=expired)
+                throw std::runtime_error("address conflict count or timeout reason");
+        }
+    }
+    std::stop_source cancel;
+    attempts = 0;
+    try {
+        selectTemporaryAddress(adapter,subnet,0,cancel.get_token(),[&](Ip,auto) {
+            ++attempts;
+            cancel.request_stop();
+            return false;
+        });
+        throw std::runtime_error("address selection ignored cancellation");
+    } catch (const Cancelled&) {
+        if (attempts!=1) throw std::runtime_error("candidate retried after cancellation");
+    }
+}
+
 int main() {
     try {
+        temporaryAddressTests();
         const Mac pc{2, 0, 0, 0, 0, 1}, board{2, 0, 0, 0, 0, 2};
         const Ip local = 0xc0a801fe;
         const Bytes arp{
