@@ -872,6 +872,21 @@ void updateTests() {
           ScanSettings{64,1000}.valid() && !ScanSettings{0,42}.valid(), "search parameter boundaries");
 }
 void worker() {
+    for (bool wrongIp : {true, false}) {
+        Mock mock;
+        auto advertised = mock.endpoint();
+        if (wrongIp) advertised.ip = 0x7f000002;
+        else advertised.port = advertised.port == 6000 ? 6001 : 6000;
+        mock.overrideNetwork(advertised, mock.network().mac);
+        Session session(false, [] {});
+        session.submit(Job{Action::connect, {mock.endpoint()}});
+        const auto result = waitEvent(session, [](const Event& e) {
+            return e.info || (e.kind == EventKind::state && (e.phase == Phase::offline || e.phase == Phase::ready));
+        }, 3s);
+        check(!result.info && result.phase == Phase::offline &&
+              result.text.find(L"endpoint") != std::wstring::npos && mock.reads() == 1,
+              "first manual read accepted an unexpected IP or port");
+    }
     {
         Mock mock;
         Session session(false, [] {});

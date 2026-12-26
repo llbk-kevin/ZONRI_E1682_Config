@@ -162,7 +162,9 @@ Info Session::readTarget(const Target& target, std::stop_token stop) {
             (info.network.mac == original.mac || (target.directed && pin_) || target.endpoint.ip != factoryIp))
             info.network = original;
     }
-    if (target.expectedMac && (info.network.mac != *target.expectedMac || info.network.endpoint != target.endpoint))
+    // Manual connections do not know the MAC until the first verified reply.
+    if (info.network.endpoint != target.endpoint ||
+        (target.expectedMac && info.network.mac != *target.expectedMac))
         throw Failure{identityMismatch};
     return info;
 }
