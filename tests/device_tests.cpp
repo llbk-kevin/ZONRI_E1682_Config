@@ -396,10 +396,15 @@ void nativeSessionTests() {
     }
     backend.candidates.size = static_cast<unsigned>(all.size());
     backend.candidates.unverified = 2;
+    std::atomic<unsigned> ordinary{};
     auto map = [&](Connection& connection, Endpoint endpoint, Binding, std::stop_token stop) {
         if (endpoint.port != testPort) throw Failure{L"目标无法连接 / Target unreachable"};
         const auto selected = backend.selected.load();
-        check(selected && selected <= boards.size(), "mock routes only a pinned peer");
+        if (!selected) {
+            ++ordinary;
+            throw Failure{L"模拟普通 TCP 超时 / Simulated ordinary TCP timeout"};
+        }
+        check(selected <= boards.size(), "mock routes only a pinned peer");
         connection.open(boards[selected - 1]->endpoint(), {}, stop);
     };
     constexpr Subnet narrow{factoryIp, 32}; // Exercise the isolated production endpoint.
@@ -414,7 +419,7 @@ void nativeSessionTests() {
         }
         return e.kind == EventKind::progress && e.progress.finished;
     }, 13s);
-    check(done.progress.checked == 1 && done.progress.total == 1 && done.progress.found == 5 &&
+    check(ordinary == 1 && done.progress.checked == 1 && done.progress.total == 1 && done.progress.found == 5 &&
           verified.size() == 5 && done.progress.nativeNote.find(L"5") != std::wstring::npos && !backend.selected,
           "five verified boards, deduplication and bounded rejection of five other candidates");
 
@@ -448,23 +453,28 @@ void nativeSessionTests() {
           failure.path == LinkPath::none && !boards[1]->networkWrites(),
           "unreachable switch goes offline without reopening the original peer");
 
+    // Even the successful TCP fallback uses a loopback socket. Never probe the physical factory IP.
+    auto ordinaryBoard = [&](Connection& c, Endpoint ep, Binding, std::stop_token stop) {
+        if (ep != Endpoint{factoryIp, testPort}) throw Failure{L"Unexpected test endpoint"};
+        c.open(boards.front()->endpoint(), {}, stop);
+    };
     for (const auto* cause : {L"系统 netsh 不可用 / System netsh unavailable",
                               L"提供程序不可用 / Provider unavailable",
                               L"Windows ETW/TDH 组件不可用 / Windows ETW/TDH components unavailable",
                               L"网络权限助手已断开 / Privileged network helper disconnected"}) {
         TestNetwork unavailable;
         unavailable.unavailable = cause;
-        Session fallback(true, [] {}, &unavailable);
+        Session fallback(true, [] {}, &unavailable, ordinaryBoard);
         fallback.startScan({}, testPort, {narrow});
         done = waitEvent(fallback, [](const Event& e) { return e.kind == EventKind::progress && e.progress.finished; }, 4s);
-        check(done.progress.checked == 1 &&
+        check(done.progress.checked == 1 && done.progress.found == 1 &&
               done.progress.nativeNote.find(std::wstring(cause).substr(std::wstring(cause).find(L" / ") + 3)) != std::wstring::npos,
               "optional native capability failure keeps ordinary TCP progress and diagnostic");
     }
 
     TestNetwork slow;
     slow.stall = true;
-    Session stopped(true, [] {}, &slow);
+    Session stopped(true, [] {}, &slow, ordinaryBoard);
     stopped.startScan({}, testPort, {narrow});
     const auto end = Clock::now() + 4s;
     while (!slow.collecting && Clock::now() < end) pause({}, 20ms);

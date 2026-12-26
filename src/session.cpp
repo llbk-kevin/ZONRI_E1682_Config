@@ -352,13 +352,17 @@ void Session::startScan(Adapter adapter, std::uint16_t port, std::vector<Subnet>
                                         lease.renew();
                                         const auto interval = std::chrono::milliseconds(settings.intervalMs);
                                         // Serialize the actual connect call. Waiting for the handshake stays concurrent.
-                                        try { connected = probe.startOpen({ip, port}, binding, stop); }
+                                        try {
+                                            if (!openDevice_) connected = probe.startOpen({ip, port}, binding, stop);
+                                        }
                                         catch (...) { nextStart = Clock::now() + interval; throw; }
                                         nextStart = Clock::now() + interval;
                                     }
                                 }
                                 if (claimed) {
-                                    if (!connected) probe.finishOpen(stop, 650ms);
+                                    // Injected transports complete the whole handshake outside the pacing lock.
+                                    if (openDevice_) openDevice_(probe, {ip, port}, binding, stop);
+                                    else if (!connected) probe.finishOpen(stop, 650ms);
                                     auto info = probe.info(stop, 750ms);
                                     if (info.network.endpoint == Endpoint{ip, port} && probe.echo(stop))
                                         found = info;
