@@ -59,7 +59,10 @@ void codec() {
     expectFailure([&] { decodeInfo(std::span{frame}.first(11)); });
 }
 
-enum class MockMode { normal, badHeader, timeout, drops, configuration, failRate, networkRefresh, stagedReadback, dropMac, loseMacRead, dropNetwork };
+enum class MockMode {
+    normal, badHeader, timeout, drops, configuration, failRate, networkRefresh, stagedReadback,
+    dropMac, loseMacRead, dropNetwork, wrongMacOnApply, wrongPortAfterSave
+};
 class Mock {
 public:
     explicit Mock(MockMode mode = MockMode::normal) : mode_(mode) {
@@ -158,6 +161,8 @@ private:
                         response[40] = static_cast<std::uint8_t>(divider_);
                         response[41] = static_cast<std::uint8_t>(divider_ >> 8);
                         if (mode_ == MockMode::badHeader) response[0] = 0x55;
+                        if (mode_ == MockMode::wrongMacOnApply && range_ == 1) response[36] ^= 1;
+                        if (mode_ == MockMode::wrongPortAfterSave && saves_) response[21] ^= 1;
                         reply(client, response, true);
                         break;
                     }
@@ -231,12 +236,14 @@ void transport() {
         Connection client;
         client.open(mock.endpoint(), {}, idle.get_token());
         if (mode == MockMode::normal) {
-            check(client.info(idle.get_token()).id == Id{0x26, 0x20, 0, 0x14}, "fragmented read");
+            const auto initial = client.info(idle.get_token());
+            check(initial.id == Id{0x26, 0x20, 0, 0x14}, "fragmented read");
             check(client.echo(idle.get_token()), "validated echo");
-            check(client.applyAdc(true, 1, idle.get_token()).range == 1 && mock.saves() == 1,
+            check(client.applyAdc(true, 1, initial.network, idle.get_token()).range == 1 && mock.saves() == 1,
                   "readback and flash command");
-            check(client.applyAdc(false, *parseRate(L"123"), idle.get_token()).divider == 1057 && mock.saves() == 2,
+            check(client.applyAdc(false, *parseRate(L"123"), initial.network, idle.get_token()).divider == 1057 && mock.saves() == 2,
                   "rounded sample rate readback and flash command");
+            check(mock.reads() == 5, "ADC changes added an extra read");
         } else {
             expectFailure([&] { client.info(idle.get_token(), 250ms); });
         }
@@ -872,6 +879,22 @@ void updateTests() {
           ScanSettings{64,1000}.valid() && !ScanSettings{0,42}.valid(), "search parameter boundaries");
 }
 void worker() {
+    for (auto mode : {MockMode::wrongMacOnApply, MockMode::wrongPortAfterSave}) {
+        Mock mock(mode);
+        Session session(false, [] {});
+        session.submit(Job{Action::connect, {mock.endpoint()}});
+        waitEvent(session, [](const Event& e) {return e.kind == EventKind::state && e.phase == Phase::ready;}, 2s);
+        const bool saved = mode == MockMode::wrongPortAfterSave;
+        Job job{saved ? Action::rate : Action::range};
+        job.value = saved ? 13000 : 1;
+        session.submit(job);
+        const auto result = waitEvent(session, [](const Event& e) {
+            return e.kind == EventKind::state && (e.phase == Phase::offline || e.phase == Phase::ready);
+        }, 4s);
+        check(result.phase == Phase::offline && mock.saves() == (saved ? 1u : 0u) &&
+              result.text.find(saved ? L"result unverified" : L"save not sent") != std::wstring::npos,
+              "ADC mismatch saved to Flash or reported success");
+    }
     for (bool wrongIp : {true, false}) {
         Mock mock;
         auto advertised = mock.endpoint();
@@ -968,8 +991,8 @@ void hardware(Endpoint original) {
             if (!connected) pause({}, 900ms);
         }
         check(connected, "cannot locate board to restore it");
-        client.applyAdc(true, baseline.range, {});
-        client.applyAdc(false, baseline.divider, {});
+        client.applyAdc(true, baseline.range, updated.network, {});
+        client.applyAdc(false, baseline.divider, updated.network, {});
         client.send(networkCommand(baseline.network), {});
         pause({}, 850ms);
         const auto boot = updated.boot;
@@ -990,8 +1013,8 @@ void hardware(Endpoint original) {
         std::cout << "restored original port, network and ADC settings; boot count " << updated.boot << '\n';
     };
     try {
-        check(client.applyAdc(true, range, {}).range == range, "apply hardware range");
-        check(client.applyAdc(false, divider, {}).divider == divider, "apply hardware rate");
+        check(client.applyAdc(true, range, baseline.network, {}).range == range, "apply hardware range");
+        check(client.applyAdc(false, divider, baseline.network, {}).divider == divider, "apply hardware rate");
         auto network = baseline.network;
         network.endpoint = alternate;
         client.send(networkCommand(network), {});

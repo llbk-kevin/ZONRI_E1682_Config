@@ -149,7 +149,7 @@ public:
     Info info(std::stop_token stop, std::chrono::milliseconds timeout = 1500ms);
     bool echo(std::stop_token stop, std::chrono::milliseconds timeout = 800ms);
     void restart(std::stop_token stop);
-    Info applyAdc(bool range, std::uint16_t value, std::stop_token stop);
+    Info applyAdc(bool range, std::uint16_t value, const Network& expected, std::stop_token stop);
 private:
     void ready(bool write, Clock::time_point deadline, std::stop_token stop);
     Bytes receive(std::size_t size, std::chrono::milliseconds timeout, std::stop_token stop);

@@ -479,7 +479,7 @@ void Connection::restart(std::stop_token stop) {
     send(command(0xa4c0, Bytes{0x12, 0xa5, 0xf0, 0xce}), stop);
     close();
 }
-Info Connection::applyAdc(bool range, std::uint16_t value, std::stop_token stop) {
+Info Connection::applyAdc(bool range, std::uint16_t value, const Network& expected, std::stop_token stop) {
     if ((range && value != 1 && value != 2) || (!range && value < 650))
         throw Failure{L"量程或采样率无效 / Invalid range or sample rate"};
     auto set = [&](std::uint8_t save) {
@@ -488,16 +488,22 @@ Info Connection::applyAdc(bool range, std::uint16_t value, std::stop_token stop)
         data.push_back(save);
         send(command(range ? 0xa3e2 : 0xa3d0, data), stop);
     };
+    // Check the two replies the protocol already needs. Do not write Flash on a mismatched first reply.
+    const auto verify = [&](bool saved) {
+        const auto current = info(stop);
+        if (current.network.endpoint != expected.endpoint || current.network.mac != expected.mac)
+            throw Failure{saved ? L"保存后 MAC 或地址不符，结果待确认 / MAC or endpoint changed after save; result unverified"
+                                : L"即时回读 MAC 或地址不符，未发送保存 / MAC or endpoint changed; save not sent"};
+        if ((range ? current.range : current.divider) != value)
+            throw Failure{saved ? L"保存后读回不符 / Readback after save did not match"
+                                : L"即时读回与请求不符 / Applied value did not match readback"};
+        return current;
+    };
     set(1);
     pause(stop, 100ms);
-    auto readback = info(stop);
-    if ((range ? readback.range : readback.divider) != value)
-        throw Failure{L"即时读回与请求不符 / Applied value did not match readback"};
+    verify(false);
     set(2);
     pause(stop, 800ms);
-    readback = info(stop);
-    if ((range ? readback.range : readback.divider) != value)
-        throw Failure{L"保存后读回不符 / Readback after save did not match"};
-    return readback;
+    return verify(true);
 }
 }

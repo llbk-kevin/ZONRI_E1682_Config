@@ -691,7 +691,7 @@ void Session::execute(const Job& job, std::stop_token stop) {
     }
     state(Phase::busy, L"正在应用设置 / Applying settings");
     if (job.action == Action::range || job.action == Action::rate) {
-        snapshot(connection_.applyAdc(job.action == Action::range, job.value, stop));
+        snapshot(connection_.applyAdc(job.action == Action::range, job.value, last_->network, stop));
         state(Phase::ready, L"已应用并发送上电保存 / Applied and sent for startup save");
         return;
     }
@@ -863,7 +863,7 @@ void Session::restore(Fields fields, std::stop_token stop) {
         }
         const auto adc = [&](Field field, bool range, std::uint16_t value) {
             mayHaveWritten = true;
-            auto readback = connection_.applyAdc(range, value, stop);
+            auto readback = connection_.applyAdc(range, value, current.network, stop);
             if (!matchesBoard(before, readback, current.network.mac) || readback.boot != before.boot ||
                 readback.network.endpoint != active_.endpoint)
                 throw Failure{identityMismatch};
