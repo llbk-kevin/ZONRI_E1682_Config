@@ -555,6 +555,20 @@ void windowSwitchTests() {
             command(104);
             wait([&]{return ListView_GetItemCount(list)==2 && lastProbe;}, "two results while search is active", 10s);
             check(text(104)==L"Stop search" && text(120)==formatHex(initialMac),"scan and current readback overlap");
+            const auto checkProgress = [&] {
+                RECT running{}, idle{};
+                GetWindowRect(GetDlgItem(window,130), &running);
+                GetWindowRect(GetDlgItem(window,136), &idle);
+                check(!IsRectEmpty(&running) && EqualRect(&running, &idle), "progress bounds during search");
+            };
+            checkProgress();
+            RECT outer{};
+            GetWindowRect(window, &outer);
+            SendMessageW(window, WM_ENTERSIZEMOVE, 0, 0);
+            SetWindowPos(window, nullptr, 0, 0, outer.right - outer.left + 120, outer.bottom - outer.top,
+                         SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+            SendMessageW(window, WM_EXITSIZEMOVE, 0, 0);
+            checkProgress();
             activate(1);
             wait([&]{return text(120)==formatHex(bMac) && text(109)==L"Disconnect";},"switch during search");
             check(ListView_GetItemCount(list)==2,"switch retains search rows");

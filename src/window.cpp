@@ -717,7 +717,9 @@ private:
         placePixels(searchPort, scale(portX), scale(controlsY), scale(right) - scale(portX), metrics_.filterHeight);
         place(search, x, searchY, 108, field);
         const int barX = x + 108 + gap, countX = right - 224;
-        place(scanning_ ? progressBar : progressStill, barX, searchY + (field - 14) / 2, countX - gap - barX, 14);
+        // Search state only changes visibility. Both bars need the same bounds before the next toggle.
+        for (const int id : {progressBar, progressStill})
+            place(id, barX, searchY + (field - 14) / 2, countX - gap - barX, 14);
         place(progressText, countX, searchY + (field - line) / 2, right - countX, line);
 
         const int bodyY = height - edge - inset - bodyHeight;

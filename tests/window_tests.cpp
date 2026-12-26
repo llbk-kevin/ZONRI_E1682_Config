@@ -321,6 +321,8 @@ void checkStatusUpdates(HWND w, bool english) {
     SetDlgItemTextW(w,131,progress.c_str());
 }
 void checkLayout(HWND w, HWND list, int dpi) {
+    const auto running = bounds(GetDlgItem(w,130)), idle = bounds(GetDlgItem(w,136));
+    check(!IsRectEmpty(&running) && EqualRect(&running,&idle), "search and idle bars share the initial layout");
     auto r = [&](int id) { return bounds(GetDlgItem(w, id)); };
     const int gap = MulDiv(4, dpi, 96);
     check(r(100).top - r(202).bottom >= gap && r(101).top - r(203).bottom >= gap &&
@@ -655,6 +657,8 @@ void resizeSweep(HWND w, HWND list, int dpi) {
         check(GetWindowRgn(GetDlgItem(w,id),region) != NULLREGION, "native child still clipped after sizing");
     DeleteObject(region);
     checkStatusBar(w, dpi);
+    const auto running = bounds(GetDlgItem(w,130)), idle = bounds(GetDlgItem(w,136));
+    check(!IsRectEmpty(&running) && EqualRect(&running,&idle), "both progress bars follow the final resize");
     wait(columnsFit, "final list columns after sizing release");
     if (focusInitiallySet) {
         check(AttachThreadInput(GetCurrentThreadId(), uiThread, TRUE), "reattach resize focus check");
