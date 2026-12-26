@@ -241,15 +241,14 @@ Binding TemporaryAddress::acquire(const Adapter& adapter, Subnet subnet, Ip excl
     release();
     cancelled(stop);
     if (service_) {
-        auto binding = service_->acquire(adapter, subnet, excluded, remote_);
+        Binding binding{};
+        try { binding = service_->acquire(adapter, subnet, excluded, remote_); }
+        catch (const Failure&) { cancelled(stop); throw; }
         nextRenewal_ = Clock::now() + 45s;
         if (stop.stop_requested()) { release(); throw Cancelled{}; }
         return binding;
     }
-    for (Ip candidate = subnet.last(); candidate >= subnet.first(); --candidate) {
-        cancelled(stop);
-        if (!validDeviceIp(candidate) || candidate == excluded || candidate == adapter.binding.source)
-            continue;
+    return selectTemporaryAddress(adapter, subnet, excluded, stop, [&](Ip candidate, Clock::time_point deadline) {
         InitializeUnicastIpAddressEntry(&row_);
         row_.InterfaceIndex = adapter.binding.index;
         row_.Address.Ipv4 = address(candidate);
@@ -262,38 +261,37 @@ Binding TemporaryAddress::acquire(const Adapter& adapter, Subnet subnet, Ip excl
             if (ConvertInterfaceIndexToLuid(row_.InterfaceIndex, &row_.InterfaceLuid) != NO_ERROR)
                 throw Failure{L"临时 IPv4 网卡已不可用 / Temporary IPv4 adapter unavailable"};
             auto current = row_;
-            if (GetUnicastIpAddressEntry(&current) == NO_ERROR) continue;
+            if (GetUnicastIpAddressEntry(&current) == NO_ERROR) return false;
             recordTemporaryAddress(row_);
         }
         auto error = CreateUnicastIpAddressEntry(&row_);
         if (error != NO_ERROR) {
             if (journal_) forgetTemporaryAddress(row_);
-            if (error == ERROR_OBJECT_ALREADY_EXISTS) continue;
+            if (error == ERROR_OBJECT_ALREADY_EXISTS) return false;
             throw Failure{L"无法添加临时地址 / Cannot add temporary address (" +
                           std::to_wstring(error) + L") " + systemError(error)};
         }
         owned_ = true;
-        const auto deadline = Clock::now() + 5s;
         try {
             while (Clock::now() < deadline) {
+                cancelled(stop);
                 auto state = row_;
                 if (GetUnicastIpAddressEntry(&state) != NO_ERROR) break;
                 if (state.DadState == IpDadStatePreferred) {
                     nextRenewal_ = Clock::now() + 45s;
-                    return {adapter.binding.index, candidate};
+                    return true;
                 }
                 if (state.DadState == IpDadStateDuplicate || state.DadState == IpDadStateInvalid)
                     break;
-                pause(stop, 100ms);
+                pause(stop, std::min(100ms, std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now())));
             }
         } catch (...) {
             release();
             throw;
         }
         release();
-        if (subnet.last() - candidate >= 3) break;
-    }
-    throw Failure{L"临时地址冲突或检测超时 / Temporary address conflict or detection timeout"};
+        return false;
+    });
 }
 void TemporaryAddress::renew() {
     if (Clock::now() < nextRenewal_) return;
