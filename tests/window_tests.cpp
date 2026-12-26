@@ -1,4 +1,5 @@
 #include "window.hpp"
+#include "version.h"
 #include "appearance.hpp"
 #include <commctrl.h>
 #include <algorithm>
@@ -793,6 +794,8 @@ void exercise(HWND w, bool subnetVisualOnly) {
                 command(w,503);
                 HWND about{};
                 wait([&]{return (about=find(L"#32770",IDC_ABOUT_LINKS)) && !text(about,IDC_VERSION).empty();},"About DPI");
+                check(text(about,IDC_VERSION) == (language==500 ? L"版本 " E1682_VERSION_W : L"Version " E1682_VERSION_W),
+                      "About version differs from the build");
                 scaleDialog(about,dpi);
                 RECT client{}, links=bounds(GetDlgItem(about,IDC_ABOUT_LINKS));
                 GetClientRect(about,&client);
@@ -839,7 +842,7 @@ void exercise(HWND w, bool subnetVisualOnly) {
         if (state==UpdateState::failed) check(status.find(L"failed")!=status.npos,"offline error and retry");
         check(opens==(state==UpdateState::newer ? 1u:0u), "release browser trigger");
     }
-    { std::scoped_lock lock(urlMutex); check(openedUrl==std::wstring(repositoryUrl)+L"/releases/tag/v0.4.0","exact release URL"); }
+    { std::scoped_lock lock(urlMutex); check(openedUrl==std::wstring(repositoryUrl)+L"/releases/tag/v99.0.0","exact release URL"); }
     activateLink(dialog,0);
     wait([&]{return opens==2;},"keyboard repository link");
     { std::scoped_lock lock(urlMutex); check(openedUrl==repositoryUrl,"repository URL"); }
@@ -1002,7 +1005,7 @@ int main(int argc, char** argv) {
     actions.check=[] {
         ++lookups;
         std::this_thread::sleep_for(40ms);
-        return UpdateResult{response.load(),L"v0.4.0"};
+        return UpdateResult{response.load(),L"v99.0.0"};
     };
     actions.open=[](HWND,const std::wstring& url) {
         std::scoped_lock lock(urlMutex);
