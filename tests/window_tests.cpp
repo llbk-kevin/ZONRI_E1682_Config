@@ -1,7 +1,6 @@
 #include "window.hpp"
 #include "appearance.hpp"
 #include <commctrl.h>
-#include <ole2.h>
 #include <algorithm>
 #include <atomic>
 #include <iostream>
@@ -402,41 +401,79 @@ void checkLayout(HWND w, HWND list, int dpi) {
               << r(101).top-r(203).bottom << " px, column widths " << r(108).right-r(107).left
               << "/" << first.right-r(208).left << " px\n";
 }
+// This test runs in its own process and non-interactive window station. Keep all
+// keyboard state, focus changes and clipboard writes on its UI thread.
 void copyDetails(HWND w) {
-    check(SUCCEEDED(OleInitialize(nullptr)), "clipboard test COM initialization");
-    struct ClipboardRestore {
-        IDataObject* saved{};
-        ~ClipboardRestore() {
-            if (saved) { OleSetClipboard(saved); OleFlushClipboard(); saved->Release(); }
-            OleUninitialize();
-        }
-    } clipboard;
-    check(SUCCEEDED(OleGetClipboard(&clipboard.saved)), "preserve clipboard contents");
-    const DWORD ui = GetWindowThreadProcessId(w,nullptr);
-    check(AttachThreadInput(GetCurrentThreadId(),ui,TRUE), "attach copy test thread");
+    check(OpenClipboard(w), "open test clipboard");
+    const bool empty = CountClipboardFormats()==0;
+    CloseClipboard();
+    check(empty,"non-interactive clipboard is in use");
     BYTE original[256]{}, pressed[256]{};
-    GetKeyboardState(original);
+    check(GetKeyboardState(original), "read test keyboard state");
     std::copy(std::begin(original),std::end(original),std::begin(pressed));
     pressed[VK_CONTROL] |= 0x80;
-    for(int id=140;id<145;++id) {
-        const auto field=GetDlgItem(w,id);
+    for (int id=140; id<145; ++id) {
+        const auto field = GetDlgItem(w,id);
+        check(GetWindowLongW(field,GWL_STYLE) & ES_READONLY, "hardware value is editable");
+        const auto value = std::to_wstring(id);
+        SetWindowTextW(field,value.c_str());
         SetFocus(field);
-        SetKeyboardState(pressed);
-        SendMessageW(field,WM_KEYDOWN,'A',1);
-        SetKeyboardState(original);
-        DWORD start{},end{};
-        SendMessageW(field,EM_GETSEL,reinterpret_cast<WPARAM>(&start),reinterpret_cast<LPARAM>(&end));
-        check(start==0 && end==text(w,id).size(),"Ctrl+A did not select the read-only value");
+        for (int round=0; round<3; ++round) {
+            SendMessageW(field,EM_SETSEL,0,0);
+            check(SetKeyboardState(pressed), "set test keyboard state");
+            const bool control = (GetKeyState(VK_CONTROL)&0x8000) != 0;
+            SendMessageW(field,WM_KEYDOWN,'A',1);
+            check(SetKeyboardState(original), "restore test keyboard state");
+            DWORD start{},end{};
+            SendMessageW(field,EM_GETSEL,reinterpret_cast<WPARAM>(&start),reinterpret_cast<LPARAM>(&end));
+            if (GetFocus()!=field || !control || start!=0 || end!=value.size()) {
+                std::cerr << "field=" << id << " focus=" << GetDlgCtrlID(GetFocus()) << " ctrl=" << control
+                          << " selection=" << start << ".." << end << '\n';
+                throw std::runtime_error("Ctrl+A did not select the read-only value");
+            }
+        }
         SendMessageW(field,WM_COPY,0,0);
-        wait([&]{return OpenClipboard(w)!=FALSE;},"open copied value");
-        const auto handle=GetClipboardData(CF_UNICODETEXT);
-        const auto value=handle?static_cast<const wchar_t*>(GlobalLock(handle)):nullptr;
-        const std::wstring copied=value?value:L"";
-        if(value) GlobalUnlock(handle);
+        check(OpenClipboard(w), "open isolated test clipboard");
+        const auto handle = GetClipboardData(CF_UNICODETEXT);
+        const auto data = handle ? static_cast<const wchar_t*>(GlobalLock(handle)) : nullptr;
+        const bool matches = data && value == data;
+        if (data) GlobalUnlock(handle);
+        const auto owner = GetClipboardOwner();
+        if (owner == field || owner == w) EmptyClipboard();
         CloseClipboard();
-        check(copied==text(w,id),"read-only clipboard value");
+        check(matches,"read-only clipboard value");
     }
-    AttachThreadInput(GetCurrentThreadId(),ui,FALSE);
+}
+int clipboardTest() {
+    // Windows chooses the logon-specific service station without requiring administrator rights.
+    const auto station = CreateWindowStationW(nullptr,0,WINSTA_ALL_ACCESS,nullptr);
+    USEROBJECTFLAGS flags{};
+    if (!station || !GetUserObjectInformationW(station,UOI_FLAGS,&flags,sizeof(flags),nullptr) ||
+        (flags.dwFlags & WSF_VISIBLE) || !SetProcessWindowStation(station)) {
+        std::cerr << "Cannot create an isolated window station: " << GetLastError() << '\n';
+        return 1;
+    }
+    const auto name = L"E1682Test-" + std::to_wstring(GetCurrentProcessId());
+    const auto desktop = CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
+    if (!desktop || !SetThreadDesktop(desktop)) {
+        std::cerr << "Cannot select test desktop: " << GetLastError() << '\n';
+        return 1;
+    }
+    static bool passed = false;
+    const auto run = [](HWND, UINT, UINT_PTR timer, DWORD) {
+        const auto window = find(L"E1682ConfigWindow",109);
+        if (!window) return;
+        KillTimer(nullptr,timer);
+        try { copyDetails(window); passed=true; }
+        catch (const std::exception& error) { std::cerr << error.what() << '\n'; }
+        PostMessageW(window,WM_CLOSE,0,0);
+    };
+    if (!SetTimer(nullptr,0,40,run)) return 1;
+    Winsock winsock;
+    AboutActions actions;
+    const auto result = runWindow(GetModuleHandleW(nullptr),SW_SHOWNOACTIVATE,false,nullptr,actions);
+    // This dedicated test process exits here and releases its station and desktop.
+    return passed ? result : 1;
 }
 void topologyTests() {
     const RECT left{-1600,-280,0,820}, right{0,100,1536,924}, upper{600,-1000,1440,-50};
@@ -779,7 +816,6 @@ void exercise(HWND w, bool subnetVisualOnly) {
         }
     }
     if (subnetVisualOnly) return;
-    copyDetails(w);
     viewportTests(w);
     check(!(GetWindowLongW(GetDlgItem(w,130),GWL_STYLE)&WS_VISIBLE) &&
            (GetWindowLongW(GetDlgItem(w,136),GWL_STYLE)&WS_VISIBLE), "idle progress has no active animation");
@@ -955,6 +991,7 @@ void exerciseRestore(HWND owner, bool english, RestoreExit exit, int dpi = 0) {
 
 }
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--clipboard") return clipboardTest();
     const bool subnetVisualOnly = argc == 2 && std::string_view(argv[1]) == "--subnet-visual";
     if (subnetVisualOnly && (!screenshots || !*screenshots)) {
         std::cerr << "Set E1682_SCREENSHOTS to record subnet border samples\n";
