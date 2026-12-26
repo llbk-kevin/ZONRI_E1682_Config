@@ -321,6 +321,8 @@ void checkStatusUpdates(HWND w, bool english) {
     SetDlgItemTextW(w,131,progress.c_str());
 }
 void checkLayout(HWND w, HWND list, int dpi) {
+    const auto running = bounds(GetDlgItem(w,130)), idle = bounds(GetDlgItem(w,136));
+    check(!IsRectEmpty(&running) && EqualRect(&running,&idle), "search and idle bars share the initial layout");
     auto r = [&](int id) { return bounds(GetDlgItem(w, id)); };
     const int gap = MulDiv(4, dpi, 96);
     check(r(100).top - r(202).bottom >= gap && r(101).top - r(203).bottom >= gap &&
@@ -496,17 +498,21 @@ void movementTests(HWND w, int dpi) {
     SendMessageW(w,WM_ENTERSIZEMOVE,0,0);
     SetWindowPos(w,nullptr,0,0,width-23,height-17,SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     const auto region = CreateRectRgn(0,0,0,0);
-    const auto combo = GetDlgItem(w,101);
-    check(region && GetWindowRgn(combo,region) == NULLREGION, "resize preview did not start");
+    check(region != nullptr, "create preview inspection region");
+    constexpr int maskedIds[]{101, 106, 107, 109, 112};
+    for (int id : maskedIds)
+        check(GetWindowRgn(GetDlgItem(w,id),region) == NULLREGION, "resize preview did not mask native child");
     RECT suggested{x,area.top-24,x+width+12,area.top-24+height+8};
     const auto mixed = dpi == 144 ? 96 : 144;
     SendMessageW(w,WM_DPICHANGED,MAKELONG(mixed,mixed),reinterpret_cast<LPARAM>(&suggested));
     const auto dpiResult = bounds(w);
     check(EqualRect(&suggested,&dpiResult), "DPI suggestion was clamped to a display");
-    checkStatusBar(w,mixed);
-    check(GetWindowRgn(combo,region) == NULLREGION, "DPI switch exposed sizing preview native child");
+    for (int id : maskedIds)
+        check(GetWindowRgn(GetDlgItem(w,id),region) == NULLREGION, "DPI switch exposed sizing preview native child");
     SendMessageW(w,WM_EXITSIZEMOVE,0,0);
-    check(GetWindowRgn(combo,region) != NULLREGION, "DPI preview did not restore the native child");
+    for (int id : maskedIds)
+        check(GetWindowRgn(GetDlgItem(w,id),region) != NULLREGION, "DPI preview did not restore the native child");
+    checkStatusBar(w,mixed);
     DeleteObject(region);
     SendMessageW(w,WM_DPICHANGED,MAKELONG(dpi,dpi),reinterpret_cast<LPARAM>(&initial));
 }
@@ -597,11 +603,20 @@ void resizeSweep(HWND w, HWND list, int dpi) {
                      SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
     };
     SetDlgItemTextW(w,107,L"192.168.0.022");
-    const int combos[]{100, 101, 125};
-    RECT startingCombos[std::size(combos)]{};
+    const DWORD uiThread = GetWindowThreadProcessId(w, nullptr);
+    const bool wasVisible = IsWindowVisible(w) != FALSE;
+    if (!wasVisible) ShowWindow(w, SW_SHOWNOACTIVATE);
+    check(AttachThreadInput(GetCurrentThreadId(), uiThread, TRUE), "attach resize focus check");
+    SetFocus(GetDlgItem(w, 107));
+    const bool focusInitiallySet = GetFocus() == GetDlgItem(w, 107);
+    AttachThreadInput(GetCurrentThreadId(), uiThread, FALSE);
+    SendDlgItemMessageW(w,107,EM_SETSEL,0,3);
+
+    constexpr int watched[]{100, 101, 106, 107, 109, 112, 125};
+    RECT starting[std::size(watched)]{};
     const auto region = CreateRectRgn(0, 0, 0, 0);
-    check(region != nullptr, "could not inspect combo clipping");
-    for (unsigned i = 0; i < std::size(combos); ++i) startingCombos[i] = bounds(GetDlgItem(w,combos[i]));
+    check(region != nullptr, "could not inspect preview clipping");
+    for (unsigned i = 0; i < std::size(watched); ++i) starting[i] = bounds(GetDlgItem(w,watched[i]));
     const auto columnsFit = [&] {
         RECT client{};
         GetClientRect(list, &client);
@@ -612,28 +627,75 @@ void resizeSweep(HWND w, HWND list, int dpi) {
     SendMessageW(w, WM_ENTERSIZEMOVE, 0, 0);
     for (const auto size : {SIZE{700,540}, SIZE{850,590}, SIZE{960,720}, SIZE{810,560}, SIZE{640,450}, SIZE{970,730}}) {
         resize(size.cx, size.cy);
-        wait([&] {
-            RECT client{};
-            GetClientRect(w, &client);
-            MapWindowPoints(w, nullptr, reinterpret_cast<POINT*>(&client), 2);
-            const auto footer = bounds(GetDlgItem(w,112));
-            return footer.right == client.right && footer.bottom == client.bottom;
-        }, "resize handling");
-        wait(columnsFit, "list columns did not fit during interactive resize");
-        checkStatusBar(w, dpi);
-        for (unsigned i = 0; i < std::size(combos); ++i) {
-            const auto combo = GetDlgItem(w,combos[i]);
-            const auto actual = bounds(combo);
-            // Only the outer window can change its screen origin during the sizing loop.
-            check(actual.right - actual.left == startingCombos[i].right - startingCombos[i].left &&
-                  GetWindowRgn(combo,region) == NULLREGION,
-                  "native combo was resized or exposed during the sizing loop");
+        for (unsigned i = 0; i < std::size(watched); ++i) {
+            const auto child = GetDlgItem(w,watched[i]);
+            const auto actual = bounds(child);
+            check(actual.right - actual.left == starting[i].right - starting[i].left &&
+                  actual.bottom - actual.top == starting[i].bottom - starting[i].top &&
+                  GetWindowRgn(child,region) == NULLREGION,
+                  "native child moved or exposed during single-buffered sizing");
+        }
+        RECT client{};
+        GetClientRect(w, &client);
+        check(client.right > 0 && client.bottom > 0, "preview client area");
+        HDC screenDC = GetDC(nullptr);
+        HDC memDC = CreateCompatibleDC(screenDC);
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), client.right, -client.bottom, 1, 32, BI_RGB};
+        void* surface{};
+        HBITMAP bmp = CreateDIBSection(screenDC,&info,DIB_RGB_COLORS,&surface,nullptr,0);
+        check(memDC && bmp && surface, "preview verify surface");
+        HGDIOBJ old = SelectObject(memDC, bmp);
+        check(PrintWindow(w, memDC, PW_CLIENTONLY) != FALSE, "PrintWindow preview render");
+        GdiFlush();
+        // PrintWindow can succeed for a blank frame. Inspect both ends of the actual preview.
+        const auto* pixels = static_cast<const DWORD*>(surface);
+        const auto count = [&](int top, int bottom, auto matches) {
+            return std::count_if(pixels + top * client.right, pixels + bottom * client.right, matches);
+        };
+        const auto dark = [](DWORD p) {return (p & 0xff) < 150 && ((p >> 8) & 0xff) < 150 && ((p >> 16) & 0xff) < 150;};
+        check(count(0,MulDiv(100,dpi,96),dark) > 60 &&
+              count(client.bottom-MulDiv(19,dpi,96),client.bottom,dark) > 10, "blank preview controls or status");
+        if (focusInitiallySet && size.cx == 960) {
+            const auto c = GetSysColor(COLOR_HIGHLIGHT);
+            const auto highlight = RGB(GetBValue(c),GetGValue(c),GetRValue(c));
+            check(count(client.bottom/3,client.bottom,[&](DWORD p) {return (p & 0xffffff) == highlight;}) > 40,
+                  "missing selection in focused edit preview");
+        }
+        SelectObject(memDC, old);
+        DeleteObject(bmp);
+        DeleteDC(memDC);
+        ReleaseDC(nullptr, screenDC);
+        if (screenshots && size.cx == 960 && size.cy == 720) {
+            const bool en = text(w,109) == L"Connect";
+            saveWindow(w, L"preview-" + std::to_wstring(dpi) + (en ? L"-en" : L"-zh"));
         }
     }
     SendMessageW(w, WM_EXITSIZEMOVE, 0, 0);
-    for (int id : combos)
-        check(GetWindowRgn(GetDlgItem(w,id),region) != NULLREGION, "native combo still clipped after sizing");
+    for (int id : watched)
+        check(GetWindowRgn(GetDlgItem(w,id),region) != NULLREGION, "native child still clipped after sizing");
+    check(SendDlgItemMessageW(w,107,EM_GETSEL,0,0) == MAKELONG(0,3), "selection lost on release");
+    // A missing drawing target must restore all children immediately, even before the gesture ends.
+    SendMessageW(w,WM_ENTERSIZEMOVE,0,0);
+    resize(940,715);
+    check(GetWindowRgn(GetDlgItem(w,107),region) == NULLREGION,"could not enter second preview");
+    SendMessageW(w,WM_PRINTCLIENT,0,PRF_CLIENT);
+    resize(970,730);
+    for (int id : watched)
+        check(GetWindowRgn(GetDlgItem(w,id),region) != NULLREGION, "preview failure left native control clipped");
+    SendMessageW(w,WM_EXITSIZEMOVE,0,0);
     DeleteObject(region);
+    checkStatusBar(w, dpi);
+    const auto running = bounds(GetDlgItem(w,130)), idle = bounds(GetDlgItem(w,136));
+    check(!IsRectEmpty(&running) && EqualRect(&running,&idle), "both progress bars follow the final resize");
+    wait(columnsFit, "final list columns after sizing release");
+    if (focusInitiallySet) {
+        check(AttachThreadInput(GetCurrentThreadId(), uiThread, TRUE), "reattach resize focus check");
+        check(GetFocus() == GetDlgItem(w, 107), "focus lost across single-buffered resize");
+        AttachThreadInput(GetCurrentThreadId(), uiThread, FALSE);
+    }
+    if (!wasVisible) ShowWindow(w, SW_HIDE);
+
     ShowWindow(w, SW_MAXIMIZE);
     wait([&] { return IsZoomed(w) != FALSE; }, "maximize during resize sweep");
     checkStatusBar(w, dpi);
@@ -648,6 +710,7 @@ void resizeSweep(HWND w, HWND list, int dpi) {
     checkComboPopup(GetDlgItem(w,101), 3);
     checkComboPopup(GetDlgItem(w,125), 2);
     SetDlgItemTextW(w,107,L"192.168.1.250");
+    std::this_thread::sleep_for(180ms);
 }
 
 void checkDialogButtons(HWND dialog, int dpi, std::initializer_list<int> ids);

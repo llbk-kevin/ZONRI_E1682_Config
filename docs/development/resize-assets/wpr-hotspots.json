@@ -1,0 +1,41 @@
+{
+  "cpu_samples": 4861,
+  "first_record_hits": {
+    "amdkmdag.sys": 23,
+    "cdd.dll": 34,
+    "comctl32.dll": 56,
+    "dxgkrnl.sys": 27,
+    "dxgmms2.sys": 16,
+    "final-trace.exe": 77,
+    "gdi32full.dll": 11,
+    "kernel32.dll": 64,
+    "ntdll.dll": 77,
+    "ntoskrnl.exe": 4852,
+    "user32.dll": 77,
+    "uxtheme.dll": 70,
+    "win32k.sys": 4834,
+    "win32kbase.sys": 4521,
+    "win32kfull.sys": 4811,
+    "win32u.dll": 77
+  },
+  "module_hits": {
+    "amdkmdag.sys": 23,
+    "cdd.dll": 34,
+    "comctl32.dll": 783,
+    "dxgkrnl.sys": 27,
+    "final-trace.exe": 1125,
+    "gdi32.dll": 91,
+    "gdi32full.dll": 144,
+    "kernel32.dll": 940,
+    "ntdll.dll": 1125,
+    "ntoskrnl.exe": 4854,
+    "user32.dll": 1125,
+    "uxtheme.dll": 814,
+    "win32k.sys": 4849,
+    "win32kbase.sys": 4521,
+    "win32kfull.sys": 4843,
+    "win32u.dll": 1141
+  },
+  "scope": "UI thread",
+  "slow_calls": 67
+}

@@ -214,3 +214,27 @@ function Click([int]$Id) { [E1682Smoke]::Click($window, $Id) }
 function Status-Part([int]$Pane) { [E1682Smoke]::StatusPart($window, $Pane) }
 function Text([int]$Id) { [E1682Smoke]::Read($window, $Id) }
 function Field([int]$Id, [string]$Value) { [E1682Smoke]::Write($window, $Id, $Value) }
+
+# Select by the actual source address. Do not persist the test adapter in the user's preferences.
+function Set-TestAdapter([string]$Source) {
+    if (!$Source) { return }
+    $combo = [E1682Smoke]::GetDlgItem($window,100)
+    $count = [E1682Smoke]::Send($window,100,0x146,0,0)
+    for ($i=0; $i -lt $count; ++$i) {
+        $length = [E1682Smoke]::Send($window,100,0x149,$i,0)
+        if ($length -lt 1) { continue }
+        $label = [Text.StringBuilder]::new($length + 1)
+        [void][E1682Smoke]::SendMessage($combo,0x148,[IntPtr]$i,$label)
+        if ($label.ToString().EndsWith(" $Source")) {
+            if ([E1682Smoke]::Send($window,100,0x14e,$i,0) -eq $i) { return }
+        }
+    }
+    throw "No active adapter with IPv4 address $Source"
+}
+function Find-TestEndpoint([string]$Address, [int]$Port, [string]$Mac = '') {
+    for ($i=0; $i -lt [E1682Smoke]::ListCount($window); ++$i) {
+        if ([E1682Smoke]::ResultText($window,$i,0) -eq "${Address}:$Port" -and
+            (!$Mac -or [E1682Smoke]::ResultText($window,$i,1) -eq $Mac)) {return $i}
+    }
+    return -1
+}

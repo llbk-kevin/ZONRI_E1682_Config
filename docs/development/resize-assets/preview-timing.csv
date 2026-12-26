@@ -1,0 +1,5 @@
+test,dpi,duration_ms,requests,set_size_call_p95_ms,geometry_updates,geometry_gap_p95_ms,sampled_frames,valid_frames,visible_updates,visible_gap_p95_ms,visible_gap_max_ms,visible_gaps_over_50_ms,edge_distance_p95_px,capture_lag_p95_ms,accumulated,release_region_ms,process_cpu_ms,peak_set_mib,ui_cpu_ms,size_count,size_p95_ms,paint_count,paint_p95_ms,ncpaint_count,ncpaint_p95_ms,pos_changed_count,pos_changed_p95_ms,ui_submit_count,ui_submit_p95_ms
+timing-Full-Offline-1,120,10569.12,181,99.11,181,94.37,372,372,163,134.72,163.62,94,21,0.64,2,603.81,10203.12,12.71,10125.0,180,11.55,180,8.02,180,22.89,180,11.61,181,96.06
+timing-Mixed-Offline-1,120,10532.46,138,123.14,138,125.01,347,347,132,143.92,213.09,92,10,0.56,0,187.54,9750,12.61,9718.75,137,32.0,137,7.45,137,27.84,137,32.06,138,118.17
+timing-Narrow-Offline-1,120,10549.36,144,99.1,141,107.81,322,322,128,155.13,312.65,93,12,0.57,0,113.44,9406.25,12.61,9375.0,140,11.17,140,7.13,140,26.37,140,11.17,144,98.5
+timing-Partial-Offline-1,120,10526.88,151,103.45,148,109.41,337,337,136,148.4,233.72,97,15,0.56,0,191.1,9781.25,12.62,9734.38,147,12.77,147,6.71,147,25.86,147,12.84,151,101.45
