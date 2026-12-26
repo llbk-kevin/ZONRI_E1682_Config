@@ -1,51 +1,39 @@
-# Windows PowerShell 5.1 / LLVM-MinGW. No persistent mappings or global code page changes.
+﻿# Windows PowerShell 5.1 / LLVM-MinGW x64
 param(
     [switch]$WithResizeTools,
     [switch]$SkipTests,
-    [ValidateRange(1,64)][int]$Jobs = 6
+    [ValidateRange(1,64)][int]$Jobs = 6,
+    [string]$BuildDir = 'build\ninja'
 )
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$source = $project
-$mapped = $null
-$folder = 'build/native'
-try {
-    # mingw32-make can misinterpret non-ASCII prerequisites written by CMake.
-    # Separate caches by letter so an occupied drive cannot redirect a previous build.
-    if ($project -match '[^\x00-\x7f]') {
-        $used = [Environment]::GetLogicalDrives()
-        foreach ($code in 90..68) {
-            $letter = [char]$code
-            $drive = "$letter" + ':'
-            if ($used -contains "$drive\") { continue }
-            & subst.exe $drive $project
-            if ($LASTEXITCODE -ne 0) { continue }
-            $mapped = $drive
-            $source = "$drive/"
-            $folder = "build/native-$letter"
-            break
-        }
-        if (!$mapped) { throw 'No free drive letter. Place the checkout in an ASCII path.' }
-    }
-    $build = $source.TrimEnd('\','/') + '/' + $folder
-    $tools = if ($WithResizeTools) { 'ON' } else { 'OFF' }
-    $configure = @('-S',$source,'-B',$build,'-G','MinGW Makefiles','-DCMAKE_CXX_COMPILER=clang++.exe',
-                   '-DCMAKE_RC_COMPILER=llvm-windres.exe','-DCMAKE_BUILD_TYPE=MinSizeRel',"-DE1682_BUILD_RESIZE_TOOLS=$tools")
-    & cmake.exe @configure
-    if ($LASTEXITCODE) { throw "Configure failed ($LASTEXITCODE)" }
-    & cmake.exe --build $build --parallel $Jobs
-    if ($LASTEXITCODE) { throw "Build failed ($LASTEXITCODE)" }
-    if (!$SkipTests) {
-        & ctest.exe --test-dir $build --output-on-failure
-        if ($LASTEXITCODE) { throw "Tests failed ($LASTEXITCODE)" }
-    }
-    & cmake.exe --build $build --target portable
-    if ($LASTEXITCODE) { throw "Packaging failed ($LASTEXITCODE)" }
-    Write-Output "BuildDir: $(Join-Path $project $folder)"
-    Write-Output "Portable: $(Join-Path $project 'dist')"
-} finally {
-    if ($mapped) {
-        & subst.exe $mapped /D
-        if ($LASTEXITCODE) { throw "Cannot release temporary mapping $mapped" }
-    }
+if (![IO.Path]::IsPathRooted($BuildDir)) { $BuildDir = Join-Path $project $BuildDir }
+$build = [IO.Path]::GetFullPath($BuildDir)
+$ninja = Join-Path $project 'build\tools\ninja.exe'
+if (!(Test-Path -LiteralPath $ninja -PathType Leaf)) {
+    $ninja = (Get-Command ninja.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 }
+if (!$ninja) {
+    throw '未找到 Ninja。请先运行 powershell.exe -NoProfile -File scripts/prepare-ninja.ps1，或在当前会话提供 ninja.exe。'
+}
+$encoding = & $ninja -t wincodepage
+if ($LASTEXITCODE -or $encoding -notmatch 'UTF-8') {
+    throw "当前 Ninja 不支持 UTF-8 构建文件。请使用 scripts/prepare-ninja.ps1 准备项目内工具。$ninja"
+}
+
+$tools = if ($WithResizeTools) { 'ON' } else { 'OFF' }
+$configure = @('-S',$project,'-B',$build,'-G','Ninja',"-DCMAKE_MAKE_PROGRAM:FILEPATH=$ninja",
+               '-DCMAKE_CXX_COMPILER=clang++.exe','-DCMAKE_RC_COMPILER=llvm-windres.exe',
+               '-DCMAKE_BUILD_TYPE=MinSizeRel','-DBUILD_TESTING=ON',"-DE1682_BUILD_RESIZE_TOOLS=$tools")
+& cmake.exe @configure
+if ($LASTEXITCODE) { throw "配置失败，退出码 $LASTEXITCODE" }
+& cmake.exe --build $build --parallel $Jobs
+if ($LASTEXITCODE) { throw "编译失败，退出码 $LASTEXITCODE" }
+if (!$SkipTests) {
+    & ctest.exe --test-dir $build --output-on-failure
+    if ($LASTEXITCODE) { throw "测试失败，退出码 $LASTEXITCODE" }
+}
+& cmake.exe --build $build --target portable
+if ($LASTEXITCODE) { throw "打包失败，退出码 $LASTEXITCODE" }
+Write-Output "BuildDir: $build"
+Write-Output "Portable: $(Join-Path $project 'dist')"
