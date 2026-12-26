@@ -3,7 +3,7 @@ function Resolve-E1682Executable([string]$Exe) {
     $files = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '..\dist') -File -Filter 'E1682Config-v*.exe' -ErrorAction Stop |
         Where-Object { $_.Name -match '^E1682Config-v[0-9]+\.[0-9]+\.[0-9]+\.exe$' })
     if ($files.Count -ne 1) {
-        throw "Expected one versioned EXE in dist. Run cmake --build build --target portable, or supply -Exe."
+        throw "Expected one versioned EXE in dist. Run scripts/build.ps1, or supply -Exe."
     }
     return $files[0].FullName
 }

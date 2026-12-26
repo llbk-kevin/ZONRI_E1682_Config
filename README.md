@@ -10,3 +10,4 @@ Windows 10/11 x64 单文件便携工具，用于搜索 E1682 板卡并配置网�
 - [构建与测试](docs/01-构建与验收.md)
 - [TCP/IP 通信协议](docs/02-E1682通信协议.md)
 - [窗口缩放测试工具与验收记录](docs/development/03-窗口缩放性能验收.md)
+- [Ninja 构建与二进制对照](docs/development/04-Ninja构建验收.md)

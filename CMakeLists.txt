@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
+if(NOT CMAKE_GENERATOR STREQUAL "Ninja")
+    message(FATAL_ERROR "E1682Config requires Ninja. Run scripts/build.ps1 or configure with -G Ninja in a fresh build directory.")
+endif()
 project(E1682Config VERSION 0.4.1 LANGUAGES CXX RC)
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "E1682Config requires a 64-bit Windows target")
@@ -14,8 +17,9 @@ target_link_libraries(e1682 PUBLIC ws2_32 iphlpapi winhttp advapi32)
 target_include_directories(e1682 PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 add_library(e1682_ui STATIC src/window.cpp src/dialogs.cpp src/session.cpp)
 target_link_libraries(e1682_ui PUBLIC e1682 comctl32 shell32 advapi32 gdi32 uxtheme)
-# windres 不会跟踪 RT_MANIFEST 等二进制资源引用。模板变化后同步重编主程序和测试的资源。
+# 显式登记窗口资源的头文件和二进制输入，避免增量构建沿用旧资源。
 set_property(SOURCE src/app.rc APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/dialogs.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/e1682.ico"
     "${CMAKE_CURRENT_BINARY_DIR}/generated/app.manifest"
     "${CMAKE_CURRENT_BINARY_DIR}/generated/version.h")
